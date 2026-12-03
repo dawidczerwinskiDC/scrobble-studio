@@ -1,11 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  asArray,
+  fetchLovedTracks,
   LastFmApiError,
   stripStarPlaceholder,
   syncRecentTracks,
 } from "@/core/ingestion/lastfm-client";
 
 describe("ingestion/lastfm-client", () => {
+  it("normalizes single-object XML-to-JSON collections cleanly via asArray", () => {
+    expect(asArray(null)).toEqual([]);
+    expect(asArray(undefined)).toEqual([]);
+    expect(asArray({ name: "Single" })).toEqual([{ name: "Single" }]);
+    expect(asArray([{ name: "A" }, { name: "B" }])).toEqual([{ name: "A" }, { name: "B" }]);
+  });
+
   it("strips the deprecated Last.fm star placeholder image hash", () => {
     expect(
       stripStarPlaceholder(
@@ -41,6 +50,109 @@ describe("ingestion/lastfm-client", () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("handles 1-element object payloads in user.getrecenttracks and user.getlovedtracks without TypeError", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("user.getlovedtracks")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            lovedtracks: {
+              "@attr": { page: "1", totalPages: "1" },
+              track: {
+                name: "Single Loved Track",
+                artist: { name: "Single Artist" },
+                date: { uts: "1700000000" },
+              },
+            },
+          }),
+        };
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          recenttracks: {
+            "@attr": { page: "1", totalPages: "1", total: "1" },
+            track: {
+              name: "Single Recent Track",
+              artist: { "#text": "Single Artist" },
+              album: { "#text": "Single Album" },
+              date: { uts: "1700000100" },
+              image: { size: "extralarge", "#text": "https://example.com/cover.jpg" },
+            },
+          },
+        }),
+      };
+    });
+
+    const loved = await fetchLovedTracks("rj", { fetchImpl: fetchMock as unknown as typeof fetch });
+    expect(loved).toEqual([{ artist: "Single Artist", track: "Single Loved Track", lovedUts: 1700000000 }]);
+
+    const batches: number[] = [];
+    const res = await syncRecentTracks({
+      username: "rj",
+      toUts: 1800000000,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      onBatch: async (_p, _tp, items) => {
+        batches.push(items.length);
+      },
+    });
+    expect(res.totalFetched).toBe(1);
+    expect(batches).toEqual([1]);
+  });
+
+  it("maintains a contiguous sliding watermark when concurrent pages finish out of order", async () => {
+    // Page 1 returns totalPages=5; page 4 resolves immediately while pages 2 & 3 delay longer
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      const page = Number(new URL(url, "http://localhost").searchParams.get("page") ?? "1");
+      if (page === 2 || page === 3) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          recenttracks: {
+            "@attr": { page: String(page), totalPages: "5", total: "5" },
+            track: [
+              {
+                name: `Track ${page}`,
+                artist: { "#text": "Artist", mbid: "" },
+                album: { "#text": "Album", mbid: "" },
+                date: { uts: String(1700000000 + page * 100) },
+                image: [],
+              },
+            ],
+          },
+        }),
+      };
+    });
+
+    const commits: Array<{ page: number; watermark: number }> = [];
+    await syncRecentTracks({
+      username: "rj",
+      toUts: 1800000000,
+      concurrency: 3,
+      baseDelayMs: 1,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      onBatch: async (page, _tp, _items, watermark) => {
+        commits.push({ page, watermark });
+      },
+    });
+
+    // Watermark must NEVER jump past an unfinished lower page and must never decrease
+    for (let i = 1; i < commits.length; i++) {
+      expect(commits[i]!.watermark).toBeGreaterThanOrEqual(commits[i - 1]!.watermark);
+    }
+    const page4Commit = commits.find((c) => c.page === 4);
+    if (page4Commit && commits.findIndex((c) => c.page === 4) < commits.findIndex((c) => c.page === 2)) {
+      expect(page4Commit.watermark).toBe(1);
+    }
+    expect(commits[commits.length - 1]!.watermark).toBe(5);
   });
 
   it("targets /api/lastfm with zero api_key param, sends x-studio-pin only when provided, retries Error 29, and strips nowplaying + uts=0", async () => {

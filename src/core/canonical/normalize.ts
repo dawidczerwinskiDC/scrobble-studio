@@ -4,8 +4,10 @@ const EDITION_KEYWORDS =
   "(?:(?:\\d{4}\\s+)?remaster(?:ed)?|remaster(?:ed)?\\s+\\d{4}|(?:super\\s+)?deluxe(?:\\s+edition)?|expanded(?:\\s+edition)?|anniversary(?:\\s+edition)?|collector'?s?\\s+edition|special\\s+edition|bonus\\s+track(?:\\s+version)?|mono|stereo|single\\s+version|radio\\s+edit|explicit|clean)";
 
 const PAREN_EDITION_RE = new RegExp(`\\s*[\\(\\[]\\s*(${EDITION_KEYWORDS}[^\\)\\]]*)\\s*[\\)\\]]`, "gi");
-const DASH_EDITION_RE = new RegExp(`\\s+[-–—:]\\s*(${EDITION_KEYWORDS}.*)$`, "i");
-const FEAT_PAREN_RE = /\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with|con)\s+[^\)\]]+[\)\]]/gi;
+// Strict end-anchored dash edition suffixes so titles like "Track - Clean Bandit Remix" or "Track - Stereo Love" are never truncated
+const DASH_EDITION_RE =
+  /\s+[-–—:]\s*((?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:version|edition|mix))?|(?:super\s+)?deluxe(?:\s+edition)?|expanded(?:\s+edition)?|anniversary(?:\s+edition)?|collector'?s?\s+edition|special(?:\s+edition)?|bonus\s+track(?:\s+version)?|(?:mono|stereo)(?:\s+(?:mix|version|remaster(?:ed)?))?|single\s+version|radio\s+edit|explicit(?:\s+version)?|clean(?:\s+version)?)$/i;
+const FEAT_PAREN_RE = /\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]/gi;
 const FEAT_INLINE_RE = /\s+(?:feat\.?|ft\.?|featuring)\s+.+$/i;
 
 export function normalizeUnicode(input: string): string {
@@ -53,7 +55,8 @@ export function extractEditionAndCleanTitle(rawTitle: string): {
 /**
  * Produces a canonical lookup key:
  * - NFKC normalized
- * - Latin diacritics folded (NFD combining marks stripped) while preserving CJK/Cyrillic/Greek scripts
+ * - Latin diacritics folded (NFD combining marks stripped)
+ * - Recomposed back to NFC so Japanese kana dakuten and Hangul remain intact
  * - Lowercased and punctuation-collapsed
  */
 export function toCombinedLookup(input: string): string {
@@ -62,6 +65,7 @@ export function toCombinedLookup(input: string): string {
     .replace(/\u0142/g, "l")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
+    .normalize("NFC")
     .toLowerCase();
 
   const cleaned = folded
@@ -69,7 +73,7 @@ export function toCombinedLookup(input: string): string {
     .replace(/\s+/g, " ")
     .trim();
 
-  return cleaned || normalizeUnicode(input).toLowerCase();
+  return cleaned || normalizeUnicode(input).normalize("NFC").toLowerCase();
 }
 
 export function applyUserRules(
@@ -97,6 +101,9 @@ export function applyUserRules(
 }
 
 export interface CanonicalizedTrack {
+  displayArtist: string;
+  displayAlbum: string;
+  displayTrack: string;
   canonArtistKey: string;
   canonAlbumKey: string;
   canonTrackKey: string;
@@ -121,6 +128,9 @@ export function canonicalizeTrack(
   );
 
   return {
+    displayArtist: ruledArtist,
+    displayAlbum: albumClean.cleaned,
+    displayTrack: trackClean.cleaned,
     canonArtistKey: toCombinedLookup(ruledArtist),
     canonAlbumKey: ruledAlbum ? toCombinedLookup(albumClean.cleaned) : "",
     canonTrackKey: toCombinedLookup(trackClean.cleaned),

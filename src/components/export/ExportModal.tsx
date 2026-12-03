@@ -14,11 +14,6 @@ const FORMATS: Array<{ id: ExportFormat; label: string; desc: string }> = [
   { id: "ndjson", label: "NDJSON / JSONL", desc: "Streaming newline-delimited JSON" },
   { id: "listenbrainz", label: "ListenBrainz JSONL", desc: "Official ListenBrainz import schema" },
   { id: "parquet", label: "Apache Parquet", desc: "Columnar DuckDB / Polars binary (.parquet)" },
-  { id: "xlsx", label: "Excel (.xlsx)", desc: "Formatted Excel workbook" },
-  { id: "sqlite", label: "SQLite (.db)", desc: "Portable indexed SQLite database" },
-  { id: "markdown", label: "Obsidian Markdown", desc: "YAML frontmatter + top charts tables" },
-  { id: "m3u8", label: "M3U8 Playlist", desc: "Deduplicated media playlist" },
-  { id: "xspf", label: "XSPF Playlist", desc: "XML Shareable Playlist Format" },
   { id: "backup_gz", label: "Studio Backup (.gz)", desc: "Gzipped lossless IndexedDB restore file" },
 ];
 
@@ -31,6 +26,7 @@ export function ExportModal() {
   const timezone = useAppStore((s) => s.timezone);
   const viewMode = useAppStore((s) => s.viewMode);
   const excludeDuplicates = useAppStore((s) => s.excludeDuplicates);
+  const getExplorerFilter = useAppStore((s) => s.getExplorerFilter);
 
   const t = DICTIONARIES[locale];
 
@@ -48,20 +44,35 @@ export function ExportModal() {
     setBusy(true);
     try {
       const worker = getAnalyticsWorker();
-      const res = await worker.generateExport(
-        activeProfileId,
-        activeUsername ?? "user",
-        {
-          format,
-          scope,
-          fromUts: scope === "delta" && fromUts ? Number(fromUts) : undefined,
-          includeCanonicalColumns,
-          includeBom,
-          timezone: exportTz || timezone,
-          viewMode,
-          excludeDuplicates,
-        },
-      );
+      const activeFilter = getExplorerFilter();
+      const options: ExportOptions =
+        scope === "filtered"
+          ? {
+              format,
+              scope,
+              fromUts: activeFilter.fromUts,
+              toUts: activeFilter.toUts,
+              includeUntimestamped: activeFilter.includeUntimestamped,
+              search: activeFilter.search,
+              lovedOnly: activeFilter.lovedOnly,
+              includeCanonicalColumns,
+              includeBom,
+              timezone: exportTz || timezone,
+              viewMode,
+              excludeDuplicates,
+            }
+          : {
+              format,
+              scope,
+              fromUts: scope === "delta" && fromUts ? Number(fromUts) : undefined,
+              includeCanonicalColumns,
+              includeBom,
+              timezone: exportTz || timezone,
+              viewMode,
+              excludeDuplicates,
+            };
+
+      const res = await worker.generateExport(activeProfileId, activeUsername ?? "user", options);
       triggerBlobDownload(res.bytes, res.filename, res.mimeType);
     } finally {
       setBusy(false);
@@ -113,8 +124,12 @@ export function ExportModal() {
 
         <div className="mt-5 space-y-3 border-t border-[var(--border)] pt-4 text-xs">
           <div className="flex flex-wrap items-center gap-3">
-            <label className="font-semibold">{t.exportScope}:</label>
+            <label htmlFor="export-scope" className="font-semibold">
+              {t.exportScope}:
+            </label>
             <select
+              id="export-scope"
+              name="exportScope"
               value={scope}
               onChange={(e) => setScope(e.target.value as ExportOptions["scope"])}
               className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
@@ -126,6 +141,8 @@ export function ExportModal() {
 
             {scope === "delta" && (
               <input
+                id="export-delta-uts"
+                name="exportDeltaUts"
                 type="number"
                 value={fromUts}
                 onChange={(e) => setFromUts(e.target.value)}
@@ -136,8 +153,10 @@ export function ExportModal() {
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex cursor-pointer items-center gap-2">
+            <label htmlFor="export-canon-cols" className="inline-flex cursor-pointer items-center gap-2">
               <input
+                id="export-canon-cols"
+                name="exportCanonicalColumns"
                 type="checkbox"
                 checked={includeCanonicalColumns}
                 onChange={(e) => setIncludeCanonicalColumns(e.target.checked)}
@@ -146,8 +165,10 @@ export function ExportModal() {
             </label>
 
             {(format === "csv" || format === "tsv") && (
-              <label className="inline-flex cursor-pointer items-center gap-2">
+              <label htmlFor="export-utf8-bom" className="inline-flex cursor-pointer items-center gap-2">
                 <input
+                  id="export-utf8-bom"
+                  name="exportUtf8Bom"
                   type="checkbox"
                   checked={includeBom}
                   onChange={(e) => setIncludeBom(e.target.checked)}
@@ -163,6 +184,7 @@ export function ExportModal() {
             </label>
             <input
               id="export-tz"
+              name="exportTimezone"
               type="text"
               value={exportTz}
               onChange={(e) => setExportTz(e.target.value)}

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Heart, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, Heart, Search } from "lucide-react";
 import {
   PLAY_FLAGS,
   SOURCE_LABELS,
@@ -17,6 +17,7 @@ import { getAnalyticsWorker } from "@/lib/worker-client";
 import { useAppStore } from "@/stores/app-store";
 
 type ExplorerMode = "artist" | "album" | "track" | "plays";
+const PAGE_SIZE = 500;
 
 export function ScrobbleExplorer() {
   const locale = useAppStore((s) => s.locale);
@@ -25,17 +26,24 @@ export function ScrobbleExplorer() {
   const dataVersion = useAppStore((s) => s.dataVersion);
   const excludeDuplicates = useAppStore((s) => s.excludeDuplicates);
   const includeUntimestamped = useAppStore((s) => s.includeUntimestamped);
+  const periodPreset = useAppStore((s) => s.periodPreset);
+  const selectedYear = useAppStore((s) => s.selectedYear);
+  const customFrom = useAppStore((s) => s.customFrom);
+  const customTo = useAppStore((s) => s.customTo);
+  const search = useAppStore((s) => s.explorerSearch);
+  const lovedOnly = useAppStore((s) => s.explorerLovedOnly);
+  const setSearch = useAppStore((s) => s.setExplorerSearch);
+  const setLovedOnly = useAppStore((s) => s.setExplorerLovedOnly);
   const setExcludeDuplicates = useAppStore((s) => s.setExcludeDuplicates);
   const setIncludeUntimestamped = useAppStore((s) => s.setIncludeUntimestamped);
-  const getBaseFilter = useAppStore((s) => s.getBaseFilter);
+  const getExplorerFilter = useAppStore((s) => s.getExplorerFilter);
   const viewMode = useAppStore((s) => s.viewMode);
 
   const t = DICTIONARIES[locale];
 
   const [mode, setMode] = useState<ExplorerMode>("artist");
   const [sortBy, setSortBy] = useState<SortBasis>("scrobbles");
-  const [search, setSearch] = useState("");
-  const [lovedOnly, setLovedOnly] = useState(false);
+  const [page, setPage] = useState(0);
 
   const [entities, setEntities] = useState<RankedEntity[]>([]);
   const [plays, setPlays] = useState<ExplorerPlayItem[]>([]);
@@ -47,16 +55,11 @@ export function ScrobbleExplorer() {
     if (!activeProfileId) return;
     let cancelled = false;
     const worker = getAnalyticsWorker();
-    const filter = {
-      ...getBaseFilter(),
-      search: search.trim() || undefined,
-      lovedOnly,
-    };
+    const filter = getExplorerFilter();
 
     const run = async () => {
       if (mode === "plays") {
-        // Load virtualizable window of up to 5000 matching rows per query slice
-        const res = await worker.queryRawPlays(activeProfileId, filter, 0, 5000);
+        const res = await worker.queryRawPlays(activeProfileId, filter, page, PAGE_SIZE);
         if (!cancelled) {
           setPlays(res.items);
           setTotal(res.total);
@@ -67,8 +70,8 @@ export function ScrobbleExplorer() {
           mode as EntityType,
           sortBy,
           filter,
-          1000,
-          0,
+          PAGE_SIZE,
+          page * PAGE_SIZE,
         );
         if (!cancelled) {
           setEntities(res.items);
@@ -86,22 +89,33 @@ export function ScrobbleExplorer() {
     dataVersion,
     mode,
     sortBy,
+    page,
     search,
     lovedOnly,
     viewMode,
     excludeDuplicates,
     includeUntimestamped,
     timezone,
-    getBaseFilter,
+    periodPreset,
+    selectedYear,
+    customFrom,
+    customTo,
+    getExplorerFilter,
   ]);
 
   const rowCount = mode === "plays" ? plays.length : entities.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const virtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 48,
     overscan: 12,
   });
+
+  const handleModeChange = (nextMode: ExplorerMode) => {
+    setMode(nextMode);
+    setPage(0);
+  };
 
   return (
     <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5">
@@ -118,7 +132,7 @@ export function ScrobbleExplorer() {
             <button
               key={m}
               type="button"
-              onClick={() => setMode(m)}
+              onClick={() => handleModeChange(m)}
               className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
                 mode === m
                   ? "bg-[var(--accent-artist)] text-black"
@@ -130,8 +144,37 @@ export function ScrobbleExplorer() {
           ))}
         </div>
 
-        <div className="font-mono-num text-xs text-[var(--text-muted)]">
-          {formatNumber(total, locale)} rows
+        <div className="flex items-center gap-3 text-xs text-[var(--text-muted)]">
+          <span className="font-mono-num">
+            {total > 0
+              ? `${formatNumber(page * PAGE_SIZE + 1, locale)}–${formatNumber(
+                  Math.min(total, page * PAGE_SIZE + rowCount),
+                  locale,
+                )} / ${formatNumber(total, locale)}`
+              : "0 rows"}
+          </span>
+          {totalPages > 1 && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-label="Previous page"
+                disabled={page === 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                className="rounded border border-[var(--border)] p-1 hover:bg-[var(--surface-elevated)] disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Next page"
+                disabled={page + 1 >= totalPages}
+                onClick={() => setPage((p) => p + 1)}
+                className="rounded border border-[var(--border)] p-1 hover:bg-[var(--surface-elevated)] disabled:opacity-40"
+              >
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -143,9 +186,14 @@ export function ScrobbleExplorer() {
             aria-hidden="true"
           />
           <input
+            id="explorer-search"
+            name="explorerSearch"
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(0);
+            }}
             placeholder={t.searchPlaceholder}
             aria-label={t.searchPlaceholder}
             className="min-h-[38px] w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] py-1.5 pr-3 pl-9 text-xs text-[var(--text)]"
@@ -154,8 +202,13 @@ export function ScrobbleExplorer() {
 
         {mode !== "plays" && (
           <select
+            id="explorer-sort-by"
+            name="explorerSortBy"
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortBasis)}
+            onChange={(e) => {
+              setSortBy(e.target.value as SortBasis);
+              setPage(0);
+            }}
             aria-label="Sort basis"
             className="min-h-[38px] rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text)]"
           >
@@ -168,29 +221,53 @@ export function ScrobbleExplorer() {
           </select>
         )}
 
-        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]">
+        <label
+          htmlFor="explorer-loved-only"
+          className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]"
+        >
           <input
+            id="explorer-loved-only"
+            name="explorerLovedOnly"
             type="checkbox"
             checked={lovedOnly}
-            onChange={(e) => setLovedOnly(e.target.checked)}
+            onChange={(e) => {
+              setLovedOnly(e.target.checked);
+              setPage(0);
+            }}
           />
           <span>{t.filterLoved}</span>
         </label>
 
-        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]">
+        <label
+          htmlFor="explorer-exclude-dups"
+          className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]"
+        >
           <input
+            id="explorer-exclude-dups"
+            name="explorerExcludeDups"
             type="checkbox"
             checked={excludeDuplicates}
-            onChange={(e) => setExcludeDuplicates(e.target.checked)}
+            onChange={(e) => {
+              setExcludeDuplicates(e.target.checked);
+              setPage(0);
+            }}
           />
           <span>{t.filterDupes}</span>
         </label>
 
-        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]">
+        <label
+          htmlFor="explorer-include-untimestamped"
+          className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]"
+        >
           <input
+            id="explorer-include-untimestamped"
+            name="explorerIncludeUntimestamped"
             type="checkbox"
             checked={includeUntimestamped}
-            onChange={(e) => setIncludeUntimestamped(e.target.checked)}
+            onChange={(e) => {
+              setIncludeUntimestamped(e.target.checked);
+              setPage(0);
+            }}
           />
           <span>{t.filterUntimestamped}</span>
         </label>
@@ -278,7 +355,7 @@ export function ScrobbleExplorer() {
                 className="flex items-center gap-3 border-b border-[var(--border)] px-3 text-xs hover:bg-[var(--surface-elevated)]"
               >
                 <span className="font-mono-num w-10 shrink-0 text-right text-[var(--text-muted)]">
-                  #{vRow.index + 1}
+                  #{page * PAGE_SIZE + vRow.index + 1}
                 </span>
                 {ent.artUrl && (
                   <img

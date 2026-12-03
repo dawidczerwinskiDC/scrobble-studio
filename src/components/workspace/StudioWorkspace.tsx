@@ -1,7 +1,7 @@
 "use client";
 
 import * as Comlink from "comlink";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   BentoPeriodReport,
   MergedGroupSample,
@@ -13,6 +13,7 @@ import { parseUserInput } from "@/core/ingestion/input-parser";
 import { fetchInstantPreview, LastFmApiError } from "@/core/ingestion/lastfm-client";
 import { fetchListenBrainzPreview } from "@/core/ingestion/listenbrainz-client";
 import type { LastFmProxyStatus } from "@/lib/lastfm-proxy-auth";
+import { fetchProxyStatusOnce } from "@/lib/proxy-status-client";
 import { getAnalyticsWorker } from "@/lib/worker-client";
 import { useAppStore } from "@/stores/app-store";
 import { TopBar } from "@/components/layout/TopBar";
@@ -57,6 +58,7 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
   const setSyncError = useAppStore((s) => s.setSyncError);
   const setNowPlaying = useAppStore((s) => s.setNowPlaying);
   const setLocalIndexMeta = useAppStore((s) => s.setLocalIndexMeta);
+  const setAvailableYears = useAppStore((s) => s.setAvailableYears);
   const setProxyStatus = useAppStore((s) => s.setProxyStatus);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const getBaseFilter = useAppStore((s) => s.getBaseFilter);
@@ -69,22 +71,19 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
   const [timeline, setTimeline] = useState<TimelineBucket[]>([]);
   const [clock, setClock] = useState<number[][] | null>(null);
   const [mergedSamples, setMergedSamples] = useState<MergedGroupSample[]>([]);
+  const lastLoadedInitialRef = useRef<string | null>(null);
 
-  // Apply theme & document lang
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.lang = locale;
   }, [theme, locale]);
 
-  // Fetch server-only proxy status on mount (zero secret material returned)
+  // Single deduplicated status fetch per browser session (safe under StrictMode)
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/lastfm/status", { cache: "no-store" })
-      .then((res) => (res.ok ? (res.json() as Promise<LastFmProxyStatus>) : null))
-      .then((status) => {
-        if (!cancelled && status) setProxyStatus(status);
-      })
-      .catch(() => {});
+    fetchProxyStatusOnce().then((status) => {
+      if (!cancelled && status) setProxyStatus(status);
+    });
     return () => {
       cancelled = true;
     };
@@ -92,15 +91,9 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
 
   const resolveProxyStatus = useCallback(async (): Promise<LastFmProxyStatus | null> => {
     if (proxyStatus) return proxyStatus;
-    try {
-      const res = await fetch("/api/lastfm/status", { cache: "no-store" });
-      if (!res.ok) return null;
-      const status = (await res.json()) as LastFmProxyStatus;
-      setProxyStatus(status);
-      return status;
-    } catch {
-      return null;
-    }
+    const status = await fetchProxyStatusOnce();
+    if (status) setProxyStatus(status);
+    return status;
   }, [proxyStatus, setProxyStatus]);
 
   const preflightLastFmProxy = useCallback(
@@ -137,7 +130,7 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
       try {
         if (provider === "listenbrainz") {
           const res = await worker.startListenBrainzSync(
-            { username, mode: mode === "delta" ? "delta" : "full", dupWindowSec },
+            { username, mode: mode === "delta" ? "delta" : "full", dupWindowSec, timezone },
             Comlink.proxy((ev) => setSyncProgress(ev)),
           );
           setSyncState(res.syncState ?? null);
@@ -154,6 +147,7 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
               accessPin: trimmedPin || undefined,
               mode,
               dupWindowSec,
+              timezone,
               totalReported: meta?.totalReported,
               registeredUts: meta?.registeredUts,
               avatarUrl: meta?.avatarUrl,
@@ -188,6 +182,7 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
       setSyncError,
       setSyncProgress,
       setSyncState,
+      timezone,
     ],
   );
 
@@ -202,11 +197,13 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
       const { provider, username } = parsed;
       const profileId = `${provider}:${username.toLowerCase()}`;
       setActiveProfile({ profileId, username, provider });
+      setPreview(null);
+      setLocalIndexMeta(false, []);
       setIsBusy(true);
 
       const worker = getAnalyticsWorker();
       try {
-        const cached = await worker.loadProfileFromDb(profileId);
+        const cached = await worker.loadProfileFromDb(profileId, timezone);
         if (cached.hasData) {
           setSyncState(cached.syncState ?? null);
           setLocalIndexMeta(true, cached.years);
@@ -265,19 +262,20 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
       setPreview,
       setSyncError,
       setSyncState,
+      timezone,
     ],
   );
 
-  const handleImportFile = useCallback(
-    async (file: File) => {
+  const importBytesIntoStudio = useCallback(
+    async (fileName: string, bytes: Uint8Array) => {
       setIsBusy(true);
       setSyncError(null);
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
         const res = await getAnalyticsWorker().importFile({
-          fileName: file.name,
+          fileName,
           bytes,
           dupWindowSec,
+          timezone,
         });
         setActiveProfile({
           profileId: res.profileId,
@@ -304,17 +302,57 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
         setIsBusy(false);
       }
     },
-    [dupWindowSec, setActiveProfile, setLocalIndexMeta, setPreview, setSyncError, setSyncState],
+    [dupWindowSec, setActiveProfile, setLocalIndexMeta, setPreview, setSyncError, setSyncState, timezone],
   );
 
-  // Auto-load initial username when arriving on /u/[username]
+  const handleImportFile = useCallback(
+    async (file: File) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await importBytesIntoStudio(file.name, bytes);
+    },
+    [importBytesIntoStudio],
+  );
+
+  const handleLoadDemo = useCallback(async () => {
+    setIsBusy(true);
+    setSyncError(null);
+    try {
+      const res = await fetch("/demo/sample-demo.scrobble-backup.json.gz");
+      if (!res.ok) throw new Error(`Demo snapshot unavailable (HTTP ${res.status})`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      await importBytesIntoStudio("sample-demo.scrobble-backup.json.gz", bytes);
+    } catch (err) {
+      setSyncError({
+        message: err instanceof Error ? err.message : "Failed to load demo snapshot",
+      });
+      setIsBusy(false);
+    }
+  }, [importBytesIntoStudio, setSyncError]);
+
+  // Auto-load route parameter when arriving on or navigating between /u/[username]
   useEffect(() => {
-    if (initialInput && !activeProfileId) {
+    if (initialInput && lastLoadedInitialRef.current !== initialInput) {
+      lastLoadedInitialRef.current = initialInput;
       queueMicrotask(() => {
         void handleLoadUser(initialInput);
       });
     }
-  }, [initialInput, activeProfileId, handleLoadUser]);
+  }, [initialInput, handleLoadUser]);
+
+  // Refresh IANA-aware year pills when timezone changes
+  useEffect(() => {
+    if (!activeProfileId || !hasLocalData) return;
+    let cancelled = false;
+    getAnalyticsWorker()
+      .getAvailableYears(activeProfileId, timezone)
+      .then((yrs) => {
+        if (!cancelled) setAvailableYears(yrs);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProfileId, hasLocalData, timezone, setAvailableYears]);
 
   // Recompute Overview, Bento Report, Timeline, Clock & Canonical Inspector on filter/data change
   useEffect(() => {
@@ -376,6 +414,7 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
         <UniversalEntry
           onSubmitInput={handleLoadUser}
           onImportFile={handleImportFile}
+          onLoadDemo={handleLoadDemo}
           isBusy={isBusy}
           compact={showDashboard}
         />
@@ -444,7 +483,7 @@ export function StudioWorkspace({ initialInput }: StudioWorkspaceProps) {
       </main>
 
       <ExportModal />
-      <SettingsDrawer />
+      <SettingsDrawer onImportBackup={handleImportFile} />
     </div>
   );
 }

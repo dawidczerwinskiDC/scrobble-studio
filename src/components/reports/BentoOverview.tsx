@@ -340,6 +340,8 @@ export function BentoOverview({ overview, report, preview }: BentoOverviewProps)
 
             <div className="ml-auto flex items-center gap-1.5 text-xs">
               <input
+                id="custom-from-date"
+                name="customFromDate"
                 type="date"
                 aria-label="Custom start date"
                 value={customFrom}
@@ -348,6 +350,8 @@ export function BentoOverview({ overview, report, preview }: BentoOverviewProps)
               />
               <span className="text-[var(--text-muted)]">—</span>
               <input
+                id="custom-to-date"
+                name="customToDate"
                 type="date"
                 aria-label="Custom end date"
                 value={customTo}

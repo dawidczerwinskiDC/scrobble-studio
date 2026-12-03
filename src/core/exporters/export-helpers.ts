@@ -33,8 +33,10 @@ export function* iterateExportRows(
       ? index.getFilteredIndices({
           viewMode: options.viewMode,
           excludeDuplicates: options.excludeDuplicates,
-          includeUntimestamped: true,
+          includeUntimestamped: options.includeUntimestamped ?? false,
           timezone: options.timezone,
+          fromUts: options.fromUts,
+          toUts: options.toUts,
           lovedOnly: options.lovedOnly,
           search: options.search,
         })
@@ -45,6 +47,7 @@ export function* iterateExportRows(
             includeUntimestamped: false,
             timezone: options.timezone,
             fromUts: options.fromUts ?? 0,
+            toUts: options.toUts,
           })
         : Array.from({ length: index.length }, (_, i) => i);
 

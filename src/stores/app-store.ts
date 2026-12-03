@@ -12,7 +12,11 @@ import type {
   ViewMode,
 } from "@/core/domain/ledger";
 import { detectInitialLocale, type Locale } from "@/core/i18n/dictionaries";
-import { getDefaultTimezone } from "@/core/i18n/format";
+import {
+  getDefaultTimezone,
+  getLocalDateRangeBounds,
+  getLocalYearBounds,
+} from "@/core/i18n/format";
 import type { LastFmProxyStatus } from "@/lib/lastfm-proxy-auth";
 
 export type ThemeMode = "dark" | "light";
@@ -43,12 +47,14 @@ interface AppState {
   availableYears: number[];
   dataVersion: number;
 
-  // View controls
+  // View controls (shared across Overview, Explorer & Filtered Export)
   activeTab: ActiveTab;
   periodPreset: PeriodPreset;
   selectedYear: number | undefined;
   customFrom: string;
   customTo: string;
+  explorerSearch: string;
+  explorerLovedOnly: boolean;
   exportModalOpen: boolean;
   settingsOpen: boolean;
 
@@ -76,14 +82,45 @@ interface AppState {
   setSyncError: (err: { code?: number; message: string } | null) => void;
   setNowPlaying: (np: NowPlayingTrack | null) => void;
   setLocalIndexMeta: (hasData: boolean, years: number[]) => void;
+  setAvailableYears: (years: number[]) => void;
   bumpDataVersion: () => void;
 
   setActiveTab: (tab: ActiveTab) => void;
   setPeriod: (preset: PeriodPreset, year?: number) => void;
   setCustomRange: (from: string, to: string) => void;
+  setExplorerSearch: (q: string) => void;
+  setExplorerLovedOnly: (v: boolean) => void;
   setExportModalOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   getBaseFilter: () => OlapFilter;
+  getExplorerFilter: () => OlapFilter;
+}
+
+export function resolvePeriodBounds(
+  preset: PeriodPreset,
+  selectedYear: number | undefined,
+  customFrom: string,
+  customTo: string,
+  timezone: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): { fromUts?: number; toUts?: number } {
+  switch (preset) {
+    case "7d":
+      return { fromUts: nowSec - 7 * 86400, toUts: nowSec };
+    case "30d":
+      return { fromUts: nowSec - 30 * 86400, toUts: nowSec };
+    case "90d":
+      return { fromUts: nowSec - 90 * 86400, toUts: nowSec };
+    case "365d":
+      return { fromUts: nowSec - 365 * 86400, toUts: nowSec };
+    case "year":
+      return selectedYear ? getLocalYearBounds(selectedYear, timezone) : {};
+    case "custom":
+      return getLocalDateRangeBounds(customFrom, customTo, timezone);
+    case "all":
+    default:
+      return {};
+  }
 }
 
 export const useAppStore = create<AppState>()(
@@ -116,6 +153,8 @@ export const useAppStore = create<AppState>()(
       selectedYear: undefined,
       customFrom: "",
       customTo: "",
+      explorerSearch: "",
+      explorerLovedOnly: false,
       exportModalOpen: false,
       settingsOpen: false,
 
@@ -151,29 +190,41 @@ export const useAppStore = create<AppState>()(
       setNowPlaying: (nowPlaying) => set({ nowPlaying }),
       setLocalIndexMeta: (hasLocalData, availableYears) =>
         set((s) => ({ hasLocalData, availableYears, dataVersion: s.dataVersion + 1 })),
+      setAvailableYears: (availableYears) => set({ availableYears }),
       bumpDataVersion: () => set((s) => ({ dataVersion: s.dataVersion + 1 })),
 
       setActiveTab: (activeTab) => set({ activeTab }),
       setPeriod: (periodPreset, selectedYear) => set({ periodPreset, selectedYear }),
       setCustomRange: (customFrom, customTo) =>
         set({ periodPreset: "custom", customFrom, customTo }),
+      setExplorerSearch: (explorerSearch) => set({ explorerSearch }),
+      setExplorerLovedOnly: (explorerLovedOnly) => set({ explorerLovedOnly }),
       setExportModalOpen: (exportModalOpen) => set({ exportModalOpen }),
       setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
       getBaseFilter: () => {
         const s = get();
-        let fromUts: number | undefined;
-        let toUts: number | undefined;
-        if (s.periodPreset === "custom") {
-          if (s.customFrom) fromUts = Math.floor(Date.parse(s.customFrom) / 1000);
-          if (s.customTo) toUts = Math.floor(Date.parse(`${s.customTo}T23:59:59Z`) / 1000);
-        }
+        const { fromUts, toUts } = resolvePeriodBounds(
+          s.periodPreset,
+          s.selectedYear,
+          s.customFrom,
+          s.customTo,
+          s.timezone,
+        );
         return {
           viewMode: s.viewMode,
           excludeDuplicates: s.excludeDuplicates,
           includeUntimestamped: s.includeUntimestamped,
           timezone: s.timezone,
-          fromUts: Number.isFinite(fromUts) ? fromUts : undefined,
-          toUts: Number.isFinite(toUts) ? toUts : undefined,
+          fromUts,
+          toUts,
+        };
+      },
+      getExplorerFilter: () => {
+        const s = get();
+        return {
+          ...s.getBaseFilter(),
+          search: s.explorerSearch.trim() || undefined,
+          lovedOnly: s.explorerLovedOnly || undefined,
         };
       },
     }),

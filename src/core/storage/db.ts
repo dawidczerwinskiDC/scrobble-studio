@@ -92,6 +92,9 @@ export async function upsertPlayBatch(
           artist: item.artist,
           album: item.album,
           track: item.track,
+          displayArtist: canon.displayArtist,
+          displayAlbum: canon.displayAlbum,
+          displayTrack: canon.displayTrack,
           canonArtistKey: canon.canonArtistKey,
           canonAlbumKey: canon.canonAlbumKey,
           canonTrackKey: canon.canonTrackKey,
@@ -113,85 +116,140 @@ export async function upsertPlayBatch(
         }
       }
 
-      // 2. Load existing plays within timestamp range for idempotency & duplicate detection
-      let minUts = Number.MAX_SAFE_INTEGER;
-      let maxUts = 0;
+      // 2. Partition timestamped vs pre-2005 untimestamped (uts = 0) plays
+      const timestampedItems: IngestedScrobbleItem[] = [];
+      const untimestampedItems: IngestedScrobbleItem[] = [];
       for (const item of chunk) {
-        if (item.uts < minUts) minUts = item.uts;
-        if (item.uts > maxUts) maxUts = item.uts;
+        if (item.isUntimestamped || item.uts <= 0) {
+          untimestampedItems.push(item);
+        } else {
+          timestampedItems.push(item);
+        }
       }
 
-      const nearbyExisting = await db.plays
-        .where("[profileId+uts]")
-        .between(
-          [profileId, Math.max(0, minUts - dupWindowSec)],
-          [profileId, maxUts + dupWindowSec],
-          true,
-          true,
-        )
-        .toArray();
+      const rowsToInsert: PlayRow[] = [];
 
-      // Exact play signature set guarantees idempotency across re-syncs
-      const existingSig = new Set<string>();
-      const seenTrackTimes = new Map<string, number[]>();
+      // 3a. Timestamped plays: query ONLY the tight [minUts - window, maxUts + window] range (uts >= 1)
+      if (timestampedItems.length > 0) {
+        let minUts = Number.MAX_SAFE_INTEGER;
+        let maxUts = 0;
+        for (const item of timestampedItems) {
+          if (item.uts < minUts) minUts = item.uts;
+          if (item.uts > maxUts) maxUts = item.uts;
+        }
 
-      for (const ep of nearbyExisting) {
-        existingSig.add(`${ep.uts}:${ep.trackId}:${ep.sourceId}`);
-        if (ep.uts > 0) {
-          let cKey = trackCanonById.get(ep.trackId);
-          if (!cKey) {
-            const tr = await db.tracks.get(ep.trackId);
-            if (tr) {
-              cKey = `${tr.canonArtistKey}\0${tr.canonTrackKey}`;
-              trackCanonById.set(ep.trackId, cKey);
+        const nearbyExisting = await db.plays
+          .where("[profileId+uts]")
+          .between(
+            [profileId, Math.max(1, minUts - dupWindowSec)],
+            [profileId, maxUts + dupWindowSec],
+            true,
+            true,
+          )
+          .toArray();
+
+        // Bulk-load any missing track dictionary entries in ONE query (zero N+1 db.tracks.get)
+        const unknownTrackIds = new Set<number>();
+        for (const ep of nearbyExisting) {
+          if (!trackCanonById.has(ep.trackId)) unknownTrackIds.add(ep.trackId);
+        }
+        if (unknownTrackIds.size > 0) {
+          const fetchedTracks = await db.tracks.bulkGet(Array.from(unknownTrackIds));
+          for (const tr of fetchedTracks) {
+            if (tr?.id !== undefined) {
+              trackCanonById.set(tr.id, `${tr.canonArtistKey}\0${tr.canonTrackKey}`);
             }
           }
+        }
+
+        const existingSig = new Set<string>();
+        const seenTrackTimes = new Map<string, number[]>();
+        for (const ep of nearbyExisting) {
+          existingSig.add(`${ep.uts}:${ep.trackId}:${ep.sourceId}`);
+          const cKey = trackCanonById.get(ep.trackId);
           if (cKey) {
             const arr = seenTrackTimes.get(cKey) ?? [];
             arr.push(ep.uts);
             seenTrackTimes.set(cKey, arr);
           }
         }
+
+        const sortedTs = [...timestampedItems].sort((a, b) => a.uts - b.uts);
+        for (const item of sortedTs) {
+          const rk = makeRawTrackKey(item.artist, item.album, item.track);
+          const trackId = rawKeyToId.get(rk);
+          if (trackId === undefined) continue;
+
+          const sig = `${item.uts}:${trackId}:${sourceId}`;
+          if (existingSig.has(sig)) continue;
+          existingSig.add(sig);
+
+          let flags = 0;
+          if (dupWindowSec > 0) {
+            const cKey = trackCanonById.get(trackId);
+            if (cKey) {
+              const times = seenTrackTimes.get(cKey) ?? [];
+              const isDup = times.some((t) => Math.abs(t - item.uts) <= dupWindowSec);
+              if (isDup) flags |= PLAY_FLAGS.PROBABLE_DUP;
+              times.push(item.uts);
+              seenTrackTimes.set(cKey, times);
+            }
+          }
+          if (item.msPlayed !== undefined && item.msPlayed > 0) {
+            flags |= PLAY_FLAGS.EXACT_MS;
+          }
+
+          rowsToInsert.push({
+            profileId,
+            uts: item.uts,
+            trackId,
+            sourceId,
+            flags,
+            msPlayed: item.msPlayed,
+          });
+        }
       }
 
-      // Sort chunk chronologically so earliest play wins and subsequent <=45s plays get PROBABLE_DUP
-      const sortedChunk = [...chunk].sort((a, b) => a.uts - b.uts);
-      const rowsToInsert: PlayRow[] = [];
+      // 3b. Untimestamped (pre-2005 uts=0) plays: query ONLY uts=0 index bucket; allow repeated plays across distinct scrobbles
+      if (untimestampedItems.length > 0) {
+        const existingUntimed = await db.plays
+          .where("[profileId+uts]")
+          .equals([profileId, 0])
+          .toArray();
 
-      for (const item of sortedChunk) {
-        const rk = makeRawTrackKey(item.artist, item.album, item.track);
-        const trackId = rawKeyToId.get(rk);
-        if (trackId === undefined) continue;
+        const existingCounts = new Map<string, number>();
+        for (const ep of existingUntimed) {
+          const k = `${ep.trackId}:${ep.sourceId}`;
+          existingCounts.set(k, (existingCounts.get(k) ?? 0) + 1);
+        }
 
-        const sig = `${item.uts}:${trackId}:${sourceId}`;
-        if (existingSig.has(sig)) continue;
-        existingSig.add(sig);
+        const seenInBatch = new Map<string, number>();
+        for (const item of untimestampedItems) {
+          const rk = makeRawTrackKey(item.artist, item.album, item.track);
+          const trackId = rawKeyToId.get(rk);
+          if (trackId === undefined) continue;
 
-        let flags = 0;
-        if (item.isUntimestamped || item.uts <= 0) {
-          flags |= PLAY_FLAGS.UNTIMESTAMPED;
-        } else if (dupWindowSec > 0) {
-          const cKey = trackCanonById.get(trackId);
-          if (cKey) {
-            const times = seenTrackTimes.get(cKey) ?? [];
-            const isDup = times.some((t) => Math.abs(t - item.uts) <= dupWindowSec);
-            if (isDup) flags |= PLAY_FLAGS.PROBABLE_DUP;
-            times.push(item.uts);
-            seenTrackTimes.set(cKey, times);
+          const k = `${trackId}:${sourceId}`;
+          const nextIdx = (seenInBatch.get(k) ?? 0) + 1;
+          seenInBatch.set(k, nextIdx);
+
+          if (nextIdx <= (existingCounts.get(k) ?? 0)) {
+            continue;
           }
-        }
-        if (item.msPlayed !== undefined && item.msPlayed > 0) {
-          flags |= PLAY_FLAGS.EXACT_MS;
-        }
 
-        rowsToInsert.push({
-          profileId,
-          uts: item.uts,
-          trackId,
-          sourceId,
-          flags,
-          msPlayed: item.msPlayed,
-        });
+          let flags: number = PLAY_FLAGS.UNTIMESTAMPED;
+          if (item.msPlayed !== undefined && item.msPlayed > 0) {
+            flags |= PLAY_FLAGS.EXACT_MS;
+          }
+          rowsToInsert.push({
+            profileId,
+            uts: 0,
+            trackId,
+            sourceId,
+            flags,
+            msPlayed: item.msPlayed,
+          });
+        }
       }
 
       if (rowsToInsert.length > 0) {
@@ -230,36 +288,128 @@ export async function saveLovedTracks(
 }
 
 /**
- * Recomputes canonical keys strictly across the `tracks` dictionary (~25k rows, <15ms in browser)
- * without touching the `plays` table.
+ * Recomputes canonical keys across `tracks` AND `lovedTracks` inside a single transaction
+ * when user normalization rules change, keeping loved status aligned with canonical entities.
  */
 export async function recomputeCanonicalKeys(
   db: ScrobbleStudioDB,
   rules: UserNormalizationRule[],
 ): Promise<number> {
-  const allTracks = await db.tracks.toArray();
-  const updated: TrackDictRow[] = [];
+  return db.transaction("rw", db.tracks, db.lovedTracks, async () => {
+    const allTracks = await db.tracks.toArray();
+    const updatedTracks: TrackDictRow[] = [];
 
-  for (const t of allTracks) {
-    const canon = canonicalizeTrack(t.artist, t.album, t.track, rules);
-    if (
-      canon.canonArtistKey !== t.canonArtistKey ||
-      canon.canonAlbumKey !== t.canonAlbumKey ||
-      canon.canonTrackKey !== t.canonTrackKey ||
-      canon.extractedEdition !== t.extractedEdition
-    ) {
-      updated.push({
-        ...t,
-        canonArtistKey: canon.canonArtistKey,
-        canonAlbumKey: canon.canonAlbumKey,
-        canonTrackKey: canon.canonTrackKey,
-        extractedEdition: canon.extractedEdition,
-      });
+    for (const t of allTracks) {
+      const canon = canonicalizeTrack(t.artist, t.album, t.track, rules);
+      if (
+        canon.canonArtistKey !== t.canonArtistKey ||
+        canon.canonAlbumKey !== t.canonAlbumKey ||
+        canon.canonTrackKey !== t.canonTrackKey ||
+        canon.displayArtist !== t.displayArtist ||
+        canon.displayAlbum !== t.displayAlbum ||
+        canon.displayTrack !== t.displayTrack ||
+        canon.extractedEdition !== t.extractedEdition
+      ) {
+        updatedTracks.push({
+          ...t,
+          displayArtist: canon.displayArtist,
+          displayAlbum: canon.displayAlbum,
+          displayTrack: canon.displayTrack,
+          canonArtistKey: canon.canonArtistKey,
+          canonAlbumKey: canon.canonAlbumKey,
+          canonTrackKey: canon.canonTrackKey,
+          extractedEdition: canon.extractedEdition,
+        });
+      }
+    }
+
+    if (updatedTracks.length > 0) {
+      await db.tracks.bulkPut(updatedTracks);
+    }
+
+    const allLoved = await db.lovedTracks.toArray();
+    const keysToDelete: string[] = [];
+    const lovedToPut: LovedTrackRow[] = [];
+
+    for (const l of allLoved) {
+      const canon = canonicalizeTrack(l.artist, "", l.track, rules);
+      const nextKey = `${l.profileId}::${canon.canonArtistKey}\0${canon.canonTrackKey}`;
+      if (
+        nextKey !== l.key ||
+        canon.canonArtistKey !== l.canonArtistKey ||
+        canon.canonTrackKey !== l.canonTrackKey
+      ) {
+        keysToDelete.push(l.key);
+        lovedToPut.push({
+          ...l,
+          key: nextKey,
+          canonArtistKey: canon.canonArtistKey,
+          canonTrackKey: canon.canonTrackKey,
+        });
+      }
+    }
+
+    if (keysToDelete.length > 0) {
+      await db.lovedTracks.bulkDelete(keysToDelete);
+    }
+    if (lovedToPut.length > 0) {
+      await db.lovedTracks.bulkPut(lovedToPut);
+    }
+
+    return updatedTracks.length;
+  });
+}
+
+/**
+ * Re-evaluates `PLAY_FLAGS.PROBABLE_DUP` across an existing profile when `dupWindowSec` changes.
+ */
+export async function recomputeDuplicateFlags(
+  db: ScrobbleStudioDB,
+  profileId: string,
+  dupWindowSec: number,
+): Promise<number> {
+  const plays = await db.plays.where("profileId").equals(profileId).toArray();
+  if (plays.length === 0) return 0;
+
+  const uniqueTrackIds = Array.from(new Set(plays.map((p) => p.trackId)));
+  const tracks = await db.tracks.bulkGet(uniqueTrackIds);
+  const trackCanonById = new Map<number, string>();
+  for (const tr of tracks) {
+    if (tr?.id !== undefined) {
+      trackCanonById.set(tr.id, `${tr.canonArtistKey}\0${tr.canonTrackKey}`);
     }
   }
 
-  if (updated.length > 0) {
-    await db.tracks.bulkPut(updated);
+  const sorted = [...plays].sort((a, b) => a.uts - b.uts || (a.id ?? 0) - (b.id ?? 0));
+  const seenTrackTimes = new Map<string, number[]>();
+  const changed: PlayRow[] = [];
+
+  for (const p of sorted) {
+    let nextFlags = p.flags & ~PLAY_FLAGS.PROBABLE_DUP;
+    const isUntimed = (p.flags & PLAY_FLAGS.UNTIMESTAMPED) !== 0 || p.uts <= 0;
+
+    if (!isUntimed && dupWindowSec > 0) {
+      const cKey = trackCanonById.get(p.trackId);
+      if (cKey) {
+        const times = seenTrackTimes.get(cKey) ?? [];
+        const isDup = times.some((t) => Math.abs(t - p.uts) <= dupWindowSec);
+        if (isDup) nextFlags |= PLAY_FLAGS.PROBABLE_DUP;
+        times.push(p.uts);
+        seenTrackTimes.set(cKey, times);
+      }
+    }
+
+    if (nextFlags !== p.flags) {
+      changed.push({ ...p, flags: nextFlags });
+    }
   }
-  return updated.length;
+
+  if (changed.length > 0) {
+    const CHUNK = 5000;
+    for (let i = 0; i < changed.length; i += CHUNK) {
+      await db.plays.bulkPut(changed.slice(i, i + CHUNK));
+    }
+  }
+
+  return changed.length;
 }

@@ -17,7 +17,6 @@ import {
   type TimelineBucket,
   type UserNormalizationRule,
 } from "@/core/domain/ledger";
-import { getLocalDateParts } from "@/core/i18n/format";
 import { parseImportedTextFile } from "@/core/ingestion/file-importer";
 import {
   fetchLovedTracks,
@@ -29,6 +28,7 @@ import { ColumnarIndex } from "@/core/olap/columnar-engine";
 import {
   clearProfileData,
   recomputeCanonicalKeys,
+  recomputeDuplicateFlags,
   saveLovedTracks,
   sharedDb,
   upsertPlayBatch,
@@ -40,12 +40,6 @@ import {
   buildNdjson,
 } from "@/core/exporters/json-listenbrainz";
 import { buildParquetBytes } from "@/core/exporters/parquet";
-import { buildSqliteBytes, buildXlsxBytes } from "@/core/exporters/xlsx-sqlite";
-import {
-  buildM3u8Playlist,
-  buildMarkdownReport,
-  buildXspfPlaylist,
-} from "@/core/exporters/markdown-playlist";
 import {
   buildBackupJson,
   gunzipToString,
@@ -57,7 +51,10 @@ let activeProfileId: string | null = null;
 let activeIndex: ColumnarIndex | null = null;
 let syncAbort: AbortController | null = null;
 
-async function rebuildIndex(profileId: string): Promise<{
+async function rebuildIndex(
+  profileId: string,
+  timezone = "UTC",
+): Promise<{
   syncState?: SyncStateRow;
   hasData: boolean;
   years: number[];
@@ -71,23 +68,18 @@ async function rebuildIndex(profileId: string): Promise<{
   const uniqueTrackIds = Array.from(new Set(plays.map((p) => p.trackId)));
   const tracks =
     uniqueTrackIds.length > 0
-      ? (await sharedDb.tracks.bulkGet(uniqueTrackIds)).filter((t): t is NonNullable<typeof t> => Boolean(t))
+      ? (await sharedDb.tracks.bulkGet(uniqueTrackIds)).filter(
+          (t): t is NonNullable<typeof t> => Boolean(t),
+        )
       : [];
 
   activeProfileId = profileId;
   activeIndex = ColumnarIndex.fromRows(plays, tracks, loved);
 
-  const yearSet = new Set<number>();
-  for (let i = 0; i < activeIndex.length; i++) {
-    const u = activeIndex.uts[i]!;
-    if (u > 0) yearSet.add(getLocalDateParts(u, "UTC").year);
-  }
-  const years = Array.from(yearSet).sort((a, b) => b - a);
-
   return {
     syncState,
     hasData: plays.length > 0,
-    years,
+    years: activeIndex.getAvailableYears(timezone),
   };
 }
 
@@ -99,8 +91,12 @@ function requireIndex(profileId: string): ColumnarIndex {
 }
 
 const workerApi = {
-  async loadProfileFromDb(profileId: string) {
-    return rebuildIndex(profileId);
+  async loadProfileFromDb(profileId: string, timezone = "UTC") {
+    return rebuildIndex(profileId, timezone);
+  },
+
+  async getAvailableYears(profileId: string, timezone: string): Promise<number[]> {
+    return requireIndex(profileId).getAvailableYears(timezone);
   },
 
   pauseSync() {
@@ -112,9 +108,9 @@ const workerApi = {
     params: {
       username: string;
       accessPin?: string;
-      sessionKey?: string;
       mode: "full" | "delta" | "resume";
       dupWindowSec: number;
+      timezone?: string;
       totalReported?: number;
       registeredUts?: number;
       avatarUrl?: string;
@@ -130,6 +126,7 @@ const workerApi = {
     syncAbort?.abort();
     syncAbort = new AbortController();
     const signal = syncAbort.signal;
+    const tz = params.timezone ?? "UTC";
     const profileId = `lastfm:${params.username.toLowerCase()}`;
     const rules = await sharedDb.userRules.toArray();
     const prevState = await sharedDb.syncStates.get(profileId);
@@ -153,7 +150,6 @@ const workerApi = {
     const tStart = performance.now();
 
     try {
-      // 1. Sync loved tracks first (small, typically 1-3 pages)
       onProgress({
         phase: "loved",
         fetchedPages: 0,
@@ -166,22 +162,19 @@ const workerApi = {
 
       const loved = await fetchLovedTracks(params.username, {
         accessPin: params.accessPin,
-        sessionKey: params.sessionKey,
         signal,
       });
       await saveLovedTracks(sharedDb, profileId, loved, rules);
 
-      // 2. Sync scrobble pages
       let pagesDone = startPage - 1;
       const syncResult = await syncRecentTracks({
         username: params.username,
         accessPin: params.accessPin,
-        sessionKey: params.sessionKey,
         fromUts,
         toUts,
         startPage,
         signal,
-        onBatch: async (page, totalPages, items) => {
+        onBatch: async (_page, totalPages, items, contiguousWatermark) => {
           totalPagesKnown = Math.max(1, totalPages);
           pagesDone++;
           fetchedPlays += items.length;
@@ -211,7 +204,7 @@ const workerApi = {
             lastSyncedUts: maxUtsSeen,
             oldestSyncedUts: minUtsSeen === Number.MAX_SAFE_INTEGER ? 0 : minUtsSeen,
             lastAnchorToUts: toUts,
-            nextPageToFetch: page + 1,
+            nextPageToFetch: contiguousWatermark + 1,
             totalPagesLastRun: totalPagesKnown,
             completedFullSync: false,
             updatedAt: Math.floor(Date.now() / 1000),
@@ -261,7 +254,7 @@ const workerApi = {
         etaSeconds: 0,
       });
 
-      const rebuilt = await rebuildIndex(profileId);
+      const rebuilt = await rebuildIndex(profileId, tz);
       onProgress({
         phase: "done",
         fetchedPages: totalPagesKnown,
@@ -275,7 +268,7 @@ const workerApi = {
       return { ...rebuilt, nowPlaying: syncResult.nowPlaying };
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        await rebuildIndex(profileId);
+        await rebuildIndex(profileId, tz);
         onProgress({
           phase: "paused",
           fetchedPages: 0,
@@ -304,16 +297,18 @@ const workerApi = {
   },
 
   async startListenBrainzSync(
-    params: { username: string; mode: "full" | "delta"; dupWindowSec: number },
+    params: { username: string; mode: "full" | "delta"; dupWindowSec: number; timezone?: string },
     onProgress: (ev: SyncProgressEvent) => void,
   ) {
     syncAbort?.abort();
     syncAbort = new AbortController();
     const signal = syncAbort.signal;
+    const tz = params.timezone ?? "UTC";
     const profileId = `listenbrainz:${params.username.toLowerCase()}`;
     const rules = await sharedDb.userRules.toArray();
     const prevState = await sharedDb.syncStates.get(profileId);
-    const minTs = params.mode === "delta" && prevState?.lastSyncedUts ? prevState.lastSyncedUts + 1 : undefined;
+    const minTs =
+      params.mode === "delta" && prevState?.lastSyncedUts ? prevState.lastSyncedUts + 1 : undefined;
 
     let maxSeen = prevState?.lastSyncedUts ?? 0;
     let minSeen = prevState?.oldestSyncedUts ?? Number.MAX_SAFE_INTEGER;
@@ -360,7 +355,7 @@ const workerApi = {
         updatedAt: Math.floor(Date.now() / 1000),
       });
 
-      const rebuilt = await rebuildIndex(profileId);
+      const rebuilt = await rebuildIndex(profileId, tz);
       onProgress({
         phase: "done",
         fetchedPages: 1,
@@ -390,6 +385,7 @@ const workerApi = {
     fileName: string;
     bytes: Uint8Array;
     dupWindowSec: number;
+    timezone?: string;
   }): Promise<{
     profileId: string;
     username: string;
@@ -398,11 +394,12 @@ const workerApi = {
     years: number[];
     syncState?: SyncStateRow;
   }> {
+    const tz = params.timezone ?? "UTC";
     const lower = params.fileName.toLowerCase();
     if (lower.endsWith(".gz") || lower.includes("scrobble-backup")) {
       const jsonText = await gunzipToString(params.bytes);
       const profileId = await restoreBackupJson(sharedDb, jsonText);
-      const rebuilt = await rebuildIndex(profileId);
+      const rebuilt = await rebuildIndex(profileId, tz);
       return {
         profileId,
         username: rebuilt.syncState?.username ?? profileId.split(":")[1] ?? "imported",
@@ -444,7 +441,7 @@ const workerApi = {
       updatedAt: Math.floor(Date.now() / 1000),
     });
 
-    const rebuilt = await rebuildIndex(profileId);
+    const rebuilt = await rebuildIndex(profileId, tz);
     return {
       profileId,
       username: baseName,
@@ -513,6 +510,7 @@ const workerApi = {
   async saveUserRules(
     profileId: string | null,
     rules: UserNormalizationRule[],
+    timezone = "UTC",
   ): Promise<{ remapped: number }> {
     await sharedDb.transaction("rw", sharedDb.userRules, async () => {
       await sharedDb.userRules.clear();
@@ -520,9 +518,21 @@ const workerApi = {
     });
     const remapped = await recomputeCanonicalKeys(sharedDb, rules);
     if (profileId) {
-      await rebuildIndex(profileId);
+      await rebuildIndex(profileId, timezone);
     }
     return { remapped };
+  },
+
+  async recomputeDuplicates(
+    profileId: string,
+    dupWindowSec: number,
+    timezone = "UTC",
+  ): Promise<{ changed: number }> {
+    const changed = await recomputeDuplicateFlags(sharedDb, profileId, dupWindowSec);
+    if (changed > 0) {
+      await rebuildIndex(profileId, timezone);
+    }
+    return { changed };
   },
 
   async clearProfile(profileId: string): Promise<void> {
@@ -590,31 +600,6 @@ const workerApi = {
         bytes = new Uint8Array(buf);
         break;
       }
-      case "xlsx":
-        filename = `${safeUser}-scrobbles-${stamp}.xlsx`;
-        mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-        bytes = await buildXlsxBytes(index, options);
-        break;
-      case "sqlite":
-        filename = `${safeUser}-scrobbles-${stamp}.db`;
-        mimeType = "application/vnd.sqlite3";
-        bytes = await buildSqliteBytes(index, options);
-        break;
-      case "markdown":
-        filename = `${safeUser}-report-${stamp}.md`;
-        mimeType = "text/markdown;charset=utf-8";
-        bytes = enc.encode(buildMarkdownReport(index, username, options));
-        break;
-      case "m3u8":
-        filename = `${safeUser}-playlist-${stamp}.m3u8`;
-        mimeType = "audio/x-mpegurl;charset=utf-8";
-        bytes = enc.encode(buildM3u8Playlist(index, options));
-        break;
-      case "xspf":
-        filename = `${safeUser}-playlist-${stamp}.xspf`;
-        mimeType = "application/xspf+xml;charset=utf-8";
-        bytes = enc.encode(buildXspfPlaylist(index, `${username} Scrobbles`, options));
-        break;
       default:
         throw new Error(`Unsupported export format: ${options.format}`);
     }

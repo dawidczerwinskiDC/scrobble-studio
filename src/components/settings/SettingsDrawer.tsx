@@ -1,13 +1,17 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, Trash2, X } from "lucide-react";
+import { Plus, Trash2, Upload, X } from "lucide-react";
 import type { UserNormalizationRule } from "@/core/domain/ledger";
 import { DICTIONARIES } from "@/core/i18n/dictionaries";
 import { getAnalyticsWorker, triggerBlobDownload } from "@/lib/worker-client";
 import { useAppStore } from "@/stores/app-store";
 
-export function SettingsDrawer() {
+interface SettingsDrawerProps {
+  onImportBackup?: (file: File) => Promise<void>;
+}
+
+export function SettingsDrawer({ onImportBackup }: SettingsDrawerProps) {
   const open = useAppStore((s) => s.settingsOpen);
   const setOpen = useAppStore((s) => s.setSettingsOpen);
   const locale = useAppStore((s) => s.locale);
@@ -46,7 +50,20 @@ export function SettingsDrawer() {
     setBusy(true);
     try {
       setRules(next);
-      await getAnalyticsWorker().saveUserRules(activeProfileId, next);
+      await getAnalyticsWorker().saveUserRules(activeProfileId, next, timezone);
+      bumpDataVersion();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDupWindowChange = async (rawVal: number) => {
+    const clamped = Math.max(0, Math.min(300, Math.floor(Number.isFinite(rawVal) ? rawVal : 0)));
+    setDupWindowSec(clamped);
+    if (!activeProfileId) return;
+    setBusy(true);
+    try {
+      await getAnalyticsWorker().recomputeDuplicates(activeProfileId, clamped, timezone);
       bumpDataVersion();
     } finally {
       setBusy(false);
@@ -140,6 +157,7 @@ export function SettingsDrawer() {
                 </label>
                 <input
                   id="proxy-access-pin"
+                  name="proxyAccessPin"
                   type="password"
                   value={accessPin}
                   onChange={(e) => setAccessPin(e.target.value)}
@@ -159,6 +177,7 @@ export function SettingsDrawer() {
               </label>
               <input
                 id="settings-tz"
+                name="settingsTimezone"
                 type="text"
                 value={timezone}
                 onChange={(e) => setTimezone(e.target.value)}
@@ -171,11 +190,12 @@ export function SettingsDrawer() {
               </label>
               <input
                 id="dup-sec"
+                name="dupWindowSec"
                 type="number"
                 min={0}
                 max={300}
                 value={dupWindowSec}
-                onChange={(e) => setDupWindowSec(Number(e.target.value) || 0)}
+                onChange={(e) => void handleDupWindowChange(Number(e.target.value))}
                 className="font-mono-num mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
               />
             </div>
@@ -186,6 +206,9 @@ export function SettingsDrawer() {
             <h3 className="font-bold">{t.rulesTitle}</h3>
             <div className="mt-2 grid grid-cols-2 gap-2">
               <select
+                id="rule-scope"
+                name="ruleScope"
+                aria-label="Rule scope"
                 value={newScope}
                 onChange={(e) => setNewScope(e.target.value as UserNormalizationRule["scope"])}
                 className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs"
@@ -195,6 +218,9 @@ export function SettingsDrawer() {
                 <option value="track">Track</option>
               </select>
               <select
+                id="rule-match-type"
+                name="ruleMatchType"
+                aria-label="Rule match type"
                 value={newMatchType}
                 onChange={(e) =>
                   setNewMatchType(e.target.value as UserNormalizationRule["matchType"])
@@ -205,14 +231,20 @@ export function SettingsDrawer() {
                 <option value="exact">Exact</option>
               </select>
               <input
+                id="rule-pattern"
+                name="rulePattern"
                 type="text"
+                aria-label="Rule pattern"
                 value={newPattern}
                 onChange={(e) => setNewPattern(e.target.value)}
                 placeholder="Pattern (e.g. \\s*\\(Live\\)$)"
                 className="font-mono-num col-span-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
               />
               <input
+                id="rule-replacement"
+                name="ruleReplacement"
                 type="text"
+                aria-label="Rule replacement"
                 value={newReplacement}
                 onChange={(e) => setNewReplacement(e.target.value)}
                 placeholder="Replacement (empty to strip)"
@@ -235,8 +267,10 @@ export function SettingsDrawer() {
                   key={r.id}
                   className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
                 >
-                  <label className="flex min-w-0 flex-1 items-center gap-2">
+                  <label htmlFor={`rule-toggle-${r.id}`} className="flex min-w-0 flex-1 items-center gap-2">
                     <input
+                      id={`rule-toggle-${r.id}`}
+                      name={`ruleToggle_${r.id}`}
                       type="checkbox"
                       checked={r.enabled}
                       onChange={() =>
@@ -267,6 +301,28 @@ export function SettingsDrawer() {
             <h3 className="font-bold">{t.backupTitle}</h3>
             <p className="mt-1 text-[11px] text-[var(--text-muted)]">{t.backupDesc}</p>
             <div className="mt-3 flex flex-wrap gap-2">
+              {onImportBackup && (
+                <label
+                  htmlFor="settings-restore-backup"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-semibold text-[var(--text)] hover:bg-[var(--surface-elevated)]"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t.restoreBackup}</span>
+                  <input
+                    id="settings-restore-backup"
+                    name="restoreBackupFile"
+                    type="file"
+                    accept=".gz,.json"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        void onImportBackup(file).then(() => setOpen(false));
+                      }
+                    }}
+                  />
+                </label>
+              )}
               {activeProfileId && (
                 <>
                   <button

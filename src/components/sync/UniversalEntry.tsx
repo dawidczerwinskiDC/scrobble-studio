@@ -1,13 +1,14 @@
 "use client";
 
 import { useState, type DragEvent, type FormEvent } from "react";
-import { ArrowRight, Search, Upload } from "lucide-react";
+import { ArrowRight, Play, Search, Upload } from "lucide-react";
 import { DICTIONARIES } from "@/core/i18n/dictionaries";
 import { useAppStore } from "@/stores/app-store";
 
 interface UniversalEntryProps {
   onSubmitInput: (raw: string) => void;
   onImportFile: (file: File) => void;
+  onLoadDemo: () => void;
   isBusy: boolean;
   compact?: boolean;
 }
@@ -15,6 +16,7 @@ interface UniversalEntryProps {
 export function UniversalEntry({
   onSubmitInput,
   onImportFile,
+  onLoadDemo,
   isBusy,
   compact = false,
 }: UniversalEntryProps) {
@@ -70,6 +72,8 @@ export function UniversalEntry({
             aria-hidden="true"
           />
           <input
+            id="universal-entry-input"
+            name="profileInput"
             type="text"
             value={value}
             onChange={(e) => setValue(e.target.value)}
@@ -92,18 +96,22 @@ export function UniversalEntry({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            onClick={() => {
-              setValue("rj");
-              onSubmitInput("rj");
-            }}
-            className="rounded-md border border-[var(--border)] px-2.5 py-1 font-medium text-[var(--text)] hover:bg-[var(--surface-elevated)]"
+            disabled={isBusy}
+            onClick={onLoadDemo}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent-album)]/60 bg-[var(--accent-album)]/10 px-2.5 py-1 font-semibold text-[var(--text)] hover:bg-[var(--accent-album)]/20 disabled:opacity-50"
           >
-            {t.tryDemo}
+            <Play className="h-3 w-3 text-[var(--accent-album)]" aria-hidden="true" />
+            <span>{t.tryDemo}</span>
           </button>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] px-2.5 py-1 font-medium text-[var(--text)] hover:bg-[var(--surface-elevated)]">
+          <label
+            htmlFor="universal-file-import"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] px-2.5 py-1 font-medium text-[var(--text)] hover:bg-[var(--surface-elevated)]"
+          >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             <span>CSV / JSON / .gz</span>
             <input
+              id="universal-file-import"
+              name="scrobbleFileImport"
               type="file"
               accept=".csv,.tsv,.json,.jsonl,.ndjson,.gz"
               className="sr-only"

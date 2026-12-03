@@ -21,7 +21,6 @@ const ProxyQuerySchema = z.object({
   to: z.coerce.number().int().min(0).optional(),
   period: z.enum(["overall", "7day", "1month", "3month", "6month", "12month"]).optional(),
   extended: z.enum(["0", "1"]).optional(),
-  sk: z.string().trim().min(1).max(128).optional(),
 });
 
 const UPSTREAM_ENDPOINT = "https://ws.audioscrobbler.com/2.0/";
@@ -47,15 +46,14 @@ export async function handleLastFmProxyGet(
   };
 
   const parsed = ProxyQuerySchema.safeParse({
-    method: pick("method"),
+    method: pick("method")?.trim().toLowerCase(),
     user: pick("user"),
     page: pick("page"),
     limit: pick("limit"),
     from: pick("from"),
     to: pick("to"),
-    period: pick("period"),
+    period: pick("period")?.trim().toLowerCase(),
     extended: pick("extended"),
-    sk: pick("sk"),
   });
 
   if (!parsed.success) {
@@ -77,8 +75,9 @@ export async function handleLastFmProxyGet(
   qs.set("format", "json");
 
   const fetchImpl = deps.fetchImpl ?? fetch;
+  let upstreamRes: Response;
   try {
-    const upstreamRes = await fetchImpl(`${UPSTREAM_ENDPOINT}?${qs.toString()}`, {
+    upstreamRes = await fetchImpl(`${UPSTREAM_ENDPOINT}?${qs.toString()}`, {
       method: "GET",
       cache: "no-store",
       headers: {
@@ -86,15 +85,43 @@ export async function handleLastFmProxyGet(
       },
       signal: AbortSignal.timeout(15_000),
     });
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+    console.error("[api/lastfm] upstream fetch failed", {
+      method: parsed.data.method,
+      reason: isTimeout ? "timeout" : err instanceof Error ? err.name : "network_error",
+    });
+    return NextResponse.json(
+      {
+        error: isTimeout ? 504 : 502,
+        code: isTimeout ? "UPSTREAM_TIMEOUT" : "UPSTREAM_FETCH_ERROR",
+        message: isTimeout
+          ? "Upstream Last.fm request timed out."
+          : "Upstream Last.fm network request failed.",
+      },
+      { status: isTimeout ? 504 : 502, headers: NO_STORE_HEADERS },
+    );
+  }
 
-    const data = (await upstreamRes.json()) as Record<string, unknown>;
+  const rawText = await upstreamRes.text();
+  try {
+    const data = JSON.parse(rawText) as Record<string, unknown>;
     return NextResponse.json(data, {
       status: upstreamRes.status,
       headers: NO_STORE_HEADERS,
     });
   } catch {
+    console.error("[api/lastfm] upstream returned non-JSON", {
+      method: parsed.data.method,
+      upstreamStatus: upstreamRes.status,
+    });
     return NextResponse.json(
-      { error: 8, message: "Upstream Last.fm request failed." },
+      {
+        error: 502,
+        code: "UPSTREAM_INVALID_JSON",
+        message: `Upstream Last.fm returned invalid JSON (HTTP ${upstreamRes.status}).`,
+      },
       { status: 502, headers: NO_STORE_HEADERS },
     );
   }

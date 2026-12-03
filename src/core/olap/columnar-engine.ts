@@ -1,3 +1,4 @@
+import { extractEditionAndCleanTitle, normalizeUnicode } from "@/core/canonical/normalize";
 import {
   PLAY_FLAGS,
   type BentoCategorySummary,
@@ -17,7 +18,25 @@ import {
   type TimelineBucket,
   type TrackDictRow,
 } from "@/core/domain/ledger";
-import { getLocalDateParts, getLocalEpochDays } from "@/core/i18n/format";
+import { getLocalDateParts, getLocalEpochDays, getLocalYearBounds } from "@/core/i18n/format";
+
+interface CleanDisplayNames {
+  artist: string;
+  album: string;
+  track: string;
+}
+
+function computeStreak(days: Set<number>): number {
+  if (days.size === 0) return 0;
+  const sortedDays = Array.from(days).sort((a, b) => a - b);
+  let maxConsecutive = 0;
+  let run = 0;
+  for (let i = 0; i < sortedDays.length; i++) {
+    run = i === 0 || sortedDays[i]! === sortedDays[i - 1]! + 1 ? run + 1 : 1;
+    if (run > maxConsecutive) maxConsecutive = run;
+  }
+  return maxConsecutive;
+}
 
 export class ColumnarIndex {
   public readonly length: number;
@@ -29,6 +48,7 @@ export class ColumnarIndex {
   public readonly trackMap: Map<number, TrackDictRow>;
   public readonly lovedSet: Set<string>;
   private readonly playIds: Uint32Array;
+  private readonly cleanDisplayMap: Map<number, CleanDisplayNames>;
 
   private constructor(
     plays: PlayRow[],
@@ -46,10 +66,18 @@ export class ColumnarIndex {
     this.msPlayed = new Uint32Array(n);
     this.sourceId = new Uint8Array(n);
     this.trackMap = new Map();
+    this.cleanDisplayMap = new Map();
     this.lovedSet = new Set();
 
     for (const t of tracks) {
-      if (t.id !== undefined) this.trackMap.set(t.id, t);
+      if (t.id !== undefined) {
+        this.trackMap.set(t.id, t);
+        this.cleanDisplayMap.set(t.id, {
+          artist: t.displayArtist ?? normalizeUnicode(t.artist),
+          album: t.displayAlbum ?? (t.album ? extractEditionAndCleanTitle(t.album).cleaned : ""),
+          track: t.displayTrack ?? extractEditionAndCleanTitle(t.track).cleaned,
+        });
+      }
     }
     for (const l of loved) {
       this.lovedSet.add(`${l.canonArtistKey}\0${l.canonTrackKey}`);
@@ -80,6 +108,15 @@ export class ColumnarIndex {
     return new ColumnarIndex(plays, tracks, loved);
   }
 
+  public getAvailableYears(timezone: string): number[] {
+    const yearSet = new Set<number>();
+    for (let i = 0; i < this.length; i++) {
+      const u = this.uts[i]!;
+      if (u > 0) yearSet.add(getLocalDateParts(u, timezone).year);
+    }
+    return Array.from(yearSet).sort((a, b) => b - a);
+  }
+
   public getFilteredIndices(filter: OlapFilter): number[] {
     const indices: number[] = [];
     const q = filter.search?.trim().toLowerCase() ?? "";
@@ -97,10 +134,12 @@ export class ColumnarIndex {
       if (q) {
         const tr = this.trackMap.get(this.trackId[i]!);
         if (!tr) continue;
+        const clean = this.cleanDisplayMap.get(tr.id ?? -1);
         const match =
           tr.artist.toLowerCase().includes(q) ||
           tr.album.toLowerCase().includes(q) ||
-          tr.track.toLowerCase().includes(q);
+          tr.track.toLowerCase().includes(q) ||
+          (clean?.track.toLowerCase().includes(q) ?? false);
         if (!match) continue;
       }
 
@@ -115,21 +154,26 @@ export class ColumnarIndex {
     viewMode: OlapFilter["viewMode"],
   ): { key: string; name: string; subtitle?: string } {
     if (viewMode === "canonical") {
+      const clean = tr.id !== undefined ? this.cleanDisplayMap.get(tr.id) : undefined;
+      const artistName = clean?.artist || tr.artist;
+      const albumName = clean?.album || tr.album;
+      const trackName = clean?.track || tr.track;
+
       if (entityType === "artist") {
-        return { key: tr.canonArtistKey, name: tr.artist };
+        return { key: tr.canonArtistKey, name: artistName };
       }
       if (entityType === "album") {
         const alb = tr.canonAlbumKey || "__unknown__";
         return {
           key: `${tr.canonArtistKey}\0${alb}`,
-          name: tr.album || "(No Album)",
-          subtitle: tr.artist,
+          name: albumName || "(No Album)",
+          subtitle: artistName,
         };
       }
       return {
         key: `${tr.canonArtistKey}\0${tr.canonTrackKey}`,
-        name: tr.track,
-        subtitle: tr.artist,
+        name: trackName,
+        subtitle: artistName,
       };
     }
 
@@ -247,7 +291,8 @@ export class ColumnarIndex {
     };
   }
 
-  public getRankedEntities(
+  private rankFromIndices(
+    indices: number[],
     entityType: EntityType,
     sortBy: SortBasis,
     filter: OlapFilter,
@@ -255,8 +300,11 @@ export class ColumnarIndex {
     offset = 0,
     lite = false,
   ): { total: number; items: RankedEntity[] } {
-    const indices = this.getFilteredIndices(filter);
-    const trackDays = !lite || sortBy === "separate-days" || sortBy === "consecutive-days" || sortBy === "max-single-day";
+    const trackDays =
+      !lite ||
+      sortBy === "separate-days" ||
+      sortBy === "consecutive-days" ||
+      sortBy === "max-single-day";
 
     interface Acc {
       key: string;
@@ -312,7 +360,9 @@ export class ColumnarIndex {
           acc.name = name;
           acc.subtitle = subtitle;
         }
-        acc.variants.add(entityType === "album" ? tr.album : entityType === "track" ? tr.track : tr.artist);
+        acc.variants.add(
+          entityType === "album" ? tr.album : entityType === "track" ? tr.track : tr.artist,
+        );
       }
 
       if (u > 0) {
@@ -326,60 +376,83 @@ export class ColumnarIndex {
       }
     }
 
-    const list: RankedEntity[] = [];
+    const computeAllStreaksUpfront = sortBy === "consecutive-days";
+    const accList: Array<{ acc: Acc; entity: RankedEntity }> = [];
+
     for (const acc of map.values()) {
       let maxSingleDay = 0;
       for (const c of acc.dayCounts.values()) {
         if (c > maxSingleDay) maxSingleDay = c;
       }
-      let maxConsecutiveDays = 0;
-      if (sortBy === "consecutive-days" || list.length < 100) {
-        const sortedDays = Array.from(acc.days).sort((a, b) => a - b);
-        let run = 0;
-        for (let i = 0; i < sortedDays.length; i++) {
-          run = i === 0 || sortedDays[i]! === sortedDays[i - 1]! + 1 ? run + 1 : 1;
-          if (run > maxConsecutiveDays) maxConsecutiveDays = run;
-        }
-      }
 
-      list.push({
-        key: acc.key,
-        name: acc.name,
-        subtitle: acc.subtitle,
-        count: acc.count,
-        rawCount: acc.count,
-        separateDays: acc.days.size,
-        maxConsecutiveDays,
-        maxSingleDay,
-        firstUts: acc.firstUts === Number.MAX_SAFE_INTEGER ? 0 : acc.firstUts,
-        lastUts: acc.lastUts,
-        artUrl: acc.artUrl,
-        mergedVariants: acc.variants.size,
+      const maxConsecutiveDays = computeAllStreaksUpfront ? computeStreak(acc.days) : 0;
+
+      accList.push({
+        acc,
+        entity: {
+          key: acc.key,
+          name: acc.name,
+          subtitle: acc.subtitle,
+          count: acc.count,
+          rawCount: acc.count,
+          separateDays: acc.days.size,
+          maxConsecutiveDays,
+          maxSingleDay,
+          firstUts: acc.firstUts === Number.MAX_SAFE_INTEGER ? 0 : acc.firstUts,
+          lastUts: acc.lastUts,
+          artUrl: acc.artUrl,
+          mergedVariants: acc.variants.size,
+        },
       });
     }
 
-    list.sort((a, b) => {
+    accList.sort((a, b) => {
       switch (sortBy) {
         case "separate-days":
-          return b.separateDays - a.separateDays || b.count - a.count;
+          return b.entity.separateDays - a.entity.separateDays || b.entity.count - a.entity.count;
         case "consecutive-days":
-          return b.maxConsecutiveDays - a.maxConsecutiveDays || b.count - a.count;
+          return (
+            b.entity.maxConsecutiveDays - a.entity.maxConsecutiveDays ||
+            b.entity.count - a.entity.count
+          );
         case "max-single-day":
-          return b.maxSingleDay - a.maxSingleDay || b.count - a.count;
+          return b.entity.maxSingleDay - a.entity.maxSingleDay || b.entity.count - a.entity.count;
         case "earliest":
-          return (a.firstUts || Number.MAX_SAFE_INTEGER) - (b.firstUts || Number.MAX_SAFE_INTEGER);
+          return (
+            (a.entity.firstUts || Number.MAX_SAFE_INTEGER) -
+            (b.entity.firstUts || Number.MAX_SAFE_INTEGER)
+          );
         case "latest":
-          return b.lastUts - a.lastUts;
+          return b.entity.lastUts - a.entity.lastUts;
         case "scrobbles":
         default:
-          return b.count - a.count;
+          return b.entity.count - a.entity.count;
       }
     });
 
+    const sliced = accList.slice(offset, offset + limit).map(({ acc, entity }) => {
+      if (!computeAllStreaksUpfront && trackDays) {
+        return { ...entity, maxConsecutiveDays: computeStreak(acc.days) };
+      }
+      return entity;
+    });
+
     return {
-      total: list.length,
-      items: list.slice(offset, offset + limit),
+      total: accList.length,
+      items: sliced,
     };
+  }
+
+  public getRankedEntities(
+    entityType: EntityType,
+    sortBy: SortBasis,
+    filter: OlapFilter,
+    limit = 50,
+    offset = 0,
+    lite = false,
+  ): { total: number; items: RankedEntity[] } {
+    const indices = this.getFilteredIndices(filter);
+    return this.rankFromIndices(indices, entityType, sortBy, filter, limit, offset, lite);
   }
 
   public getBentoPeriodReport(
@@ -393,25 +466,28 @@ export class ColumnarIndex {
     let label = "All Time";
 
     if (preset === "7d") {
-      fromUts = nowSec - 7 * 86400;
-      toUts = nowSec;
+      fromUts = filter.fromUts ?? nowSec - 7 * 86400;
+      toUts = filter.toUts ?? nowSec;
       label = "7D";
     } else if (preset === "30d") {
-      fromUts = nowSec - 30 * 86400;
-      toUts = nowSec;
+      fromUts = filter.fromUts ?? nowSec - 30 * 86400;
+      toUts = filter.toUts ?? nowSec;
       label = "30D";
     } else if (preset === "90d") {
-      fromUts = nowSec - 90 * 86400;
-      toUts = nowSec;
+      fromUts = filter.fromUts ?? nowSec - 90 * 86400;
+      toUts = filter.toUts ?? nowSec;
       label = "90D";
     } else if (preset === "365d") {
-      fromUts = nowSec - 365 * 86400;
-      toUts = nowSec;
+      fromUts = filter.fromUts ?? nowSec - 365 * 86400;
+      toUts = filter.toUts ?? nowSec;
       label = "12M";
     } else if (preset === "year" && yearValue) {
-      fromUts = Math.floor(Date.UTC(yearValue, 0, 1) / 1000);
-      toUts = Math.floor(Date.UTC(yearValue, 11, 31, 23, 59, 59) / 1000);
+      const bounds = getLocalYearBounds(yearValue, filter.timezone);
+      fromUts = filter.fromUts ?? bounds.fromUts;
+      toUts = filter.toUts ?? bounds.toUts;
       label = String(yearValue);
+    } else if (preset === "custom") {
+      label = "Custom";
     } else if (preset === "all") {
       let minU = Number.MAX_SAFE_INTEGER;
       let maxU = 0;
@@ -432,12 +508,12 @@ export class ColumnarIndex {
       toUts: preset === "all" ? undefined : toUts,
     };
 
+    // Single pass for current indices + single pass for previous comparison window
     const currentIndices = this.getFilteredIndices(periodFilter);
-    const artistsRanked = this.getRankedEntities("artist", "scrobbles", periodFilter, 5, 0, true);
-    const albumsRanked = this.getRankedEntities("album", "scrobbles", periodFilter, 5, 0, true);
-    const tracksRanked = this.getRankedEntities("track", "scrobbles", periodFilter, 5, 0, true);
+    const artistsRanked = this.rankFromIndices(currentIndices, "artist", "scrobbles", periodFilter, 5, 0, true);
+    const albumsRanked = this.rankFromIndices(currentIndices, "album", "scrobbles", periodFilter, 5, 0, true);
+    const tracksRanked = this.rankFromIndices(currentIndices, "track", "scrobbles", periodFilter, 5, 0, true);
 
-    // Compute previous window for period-over-period delta %
     let prevPlays: number | null = null;
     let prevArtists: number | null = null;
     let prevAlbums: number | null = null;
@@ -453,13 +529,12 @@ export class ColumnarIndex {
       const prevIndices = this.getFilteredIndices(prevFilter);
       if (prevIndices.length > 0) {
         prevPlays = prevIndices.length;
-        prevArtists = this.getRankedEntities("artist", "scrobbles", prevFilter, 1, 0, true).total;
-        prevAlbums = this.getRankedEntities("album", "scrobbles", prevFilter, 1, 0, true).total;
-        prevTracks = this.getRankedEntities("track", "scrobbles", prevFilter, 1, 0, true).total;
+        prevArtists = this.rankFromIndices(prevIndices, "artist", "scrobbles", prevFilter, 1, 0, true).total;
+        prevAlbums = this.rankFromIndices(prevIndices, "album", "scrobbles", prevFilter, 1, 0, true).total;
+        prevTracks = this.rankFromIndices(prevIndices, "track", "scrobbles", prevFilter, 1, 0, true).total;
       }
     }
 
-    // Build 12-bucket sparklines of unique entities per bucket
     const BUCKETS = 12;
     const span = Math.max(1, toUts - fromUts);
     const artistBuckets = Array.from({ length: BUCKETS }, () => new Set<string>());
@@ -546,6 +621,7 @@ export class ColumnarIndex {
     const groups = new Map<
       string,
       {
+        displayName: string;
         artist: string;
         totalPlays: number;
         variants: Map<string, { rawTrack: string; rawAlbum: string; count: number }>;
@@ -555,10 +631,16 @@ export class ColumnarIndex {
     for (const idx of indices) {
       const tr = this.trackMap.get(this.trackId[idx]!);
       if (!tr) continue;
+      const clean = tr.id !== undefined ? this.cleanDisplayMap.get(tr.id) : undefined;
       const ck = `${tr.canonArtistKey}\0${tr.canonTrackKey}`;
       let g = groups.get(ck);
       if (!g) {
-        g = { artist: tr.artist, totalPlays: 0, variants: new Map() };
+        g = {
+          displayName: clean?.track || extractEditionAndCleanTitle(tr.track).cleaned,
+          artist: clean?.artist || tr.artist,
+          totalPlays: 0,
+          variants: new Map(),
+        };
         groups.set(ck, g);
       }
       g.totalPlays++;
@@ -574,7 +656,7 @@ export class ColumnarIndex {
       const variants = Array.from(g.variants.values()).sort((a, b) => b.count - a.count);
       merged.push({
         canonKey,
-        displayName: variants[0]!.rawTrack,
+        displayName: g.displayName,
         artist: g.artist,
         totalPlays: g.totalPlays,
         variants,

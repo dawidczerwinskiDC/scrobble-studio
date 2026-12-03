@@ -55,6 +55,9 @@ export interface TrackDictRow {
   artist: string;
   album: string;
   track: string;
+  displayArtist?: string;
+  displayAlbum?: string;
+  displayTrack?: string;
   canonArtistKey: string;
   canonAlbumKey: string;
   canonTrackKey: string;
@@ -274,17 +277,14 @@ export type ExportFormat =
   | "ndjson"
   | "listenbrainz"
   | "parquet"
-  | "xlsx"
-  | "sqlite"
-  | "markdown"
-  | "m3u8"
-  | "xspf"
   | "backup_gz";
 
 export interface ExportOptions {
   format: ExportFormat;
   scope: "all" | "filtered" | "delta";
   fromUts?: number;
+  toUts?: number;
+  includeUntimestamped?: boolean;
   includeCanonicalColumns: boolean;
   includeBom: boolean;
   timezone: string;

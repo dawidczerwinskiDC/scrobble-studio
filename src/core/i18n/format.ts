@@ -89,6 +89,79 @@ export function getTimezoneOffsetSeconds(uts: number, timezone: string): number 
   return offsetSec;
 }
 
+/**
+ * Converts a local wall-clock date/time in an IANA timezone to a UTC Unix timestamp in seconds.
+ * Uses a 2-step offset convergence so boundaries around DST transitions resolve accurately.
+ */
+export function localWallTimeToUtcSec(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  timezone: string,
+): number {
+  const approxUtc = Math.floor(Date.UTC(year, month - 1, day, hour, minute, second) / 1000);
+  const offset1 = getTimezoneOffsetSeconds(approxUtc, timezone);
+  const candidate = approxUtc - offset1;
+  const offset2 = getTimezoneOffsetSeconds(candidate, timezone);
+  return approxUtc - offset2;
+}
+
+export function getLocalYearBounds(
+  year: number,
+  timezone: string,
+): { fromUts: number; toUts: number } {
+  const fromUts = localWallTimeToUtcSec(year, 1, 1, 0, 0, 0, timezone);
+  const nextYearStart = localWallTimeToUtcSec(year + 1, 1, 1, 0, 0, 0, timezone);
+  return {
+    fromUts,
+    toUts: nextYearStart - 1,
+  };
+}
+
+export function getLocalDateRangeBounds(
+  fromYmd: string,
+  toYmd: string,
+  timezone: string,
+): { fromUts?: number; toUts?: number } {
+  let fromUts: number | undefined;
+  let toUts: number | undefined;
+
+  const fromMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(fromYmd.trim());
+  if (fromMatch) {
+    fromUts = localWallTimeToUtcSec(
+      Number(fromMatch[1]),
+      Number(fromMatch[2]),
+      Number(fromMatch[3]),
+      0,
+      0,
+      0,
+      timezone,
+    );
+  }
+
+  const toMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(toYmd.trim());
+  if (toMatch) {
+    const nextDay = new Date(
+      Date.UTC(Number(toMatch[1]), Number(toMatch[2]) - 1, Number(toMatch[3]) + 1),
+    );
+    const nextStart = localWallTimeToUtcSec(
+      nextDay.getUTCFullYear(),
+      nextDay.getUTCMonth() + 1,
+      nextDay.getUTCDate(),
+      0,
+      0,
+      0,
+      timezone,
+    );
+    toUts = nextStart - 1;
+  }
+
+  return { fromUts, toUts };
+}
+
 export function getLocalEpochDays(uts: number, timezone: string): number {
   const offset = getTimezoneOffsetSeconds(uts, timezone);
   return Math.floor((uts + offset) / 86400);

@@ -3,12 +3,13 @@ node_modules/
 out/
 dist/
 coverage/
+playwright-report/
+test-results/
 .env
 .env.local
 .env*.local
 *.tsbuildinfo
 next-env.d.ts
-public/wasm/
 AGENTS.md
 docs/RESEARCH_DOSSIER.md
 docs/DECISION_LOG.md

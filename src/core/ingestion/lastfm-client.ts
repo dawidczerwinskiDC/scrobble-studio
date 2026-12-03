@@ -34,11 +34,19 @@ export interface IngestedLovedItem {
 }
 
 export interface LastFmRequestOptions {
-  sessionKey?: string;
   accessPin?: string;
   endpoint?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+}
+
+/**
+ * Last.fm's XML-to-JSON bridge returns a single object instead of an array
+ * whenever a collection contains exactly 1 item.
+ */
+export function asArray<T>(val: T | T[] | null | undefined): T[] {
+  if (val === null || val === undefined) return [];
+  return Array.isArray(val) ? val : [val];
 }
 
 export function stripStarPlaceholder(url?: string): string | undefined {
@@ -61,15 +69,18 @@ function resolveEndpoint(endpoint: string): string {
   return endpoint;
 }
 
-function pickLargestImage(images?: Array<{ size?: string; "#text"?: string }>): string | undefined {
-  if (!Array.isArray(images)) return undefined;
+function pickLargestImage(
+  images?: Array<{ size?: string; "#text"?: string }> | { size?: string; "#text"?: string },
+): string | undefined {
+  const list = asArray(images);
+  if (list.length === 0) return undefined;
   for (const preferred of ["extralarge", "mega", "large", "medium", "small"]) {
-    const hit = images.find((img) => img.size === preferred && img["#text"]);
+    const hit = list.find((img) => img.size === preferred && img["#text"]);
     const cleaned = stripStarPlaceholder(hit?.["#text"]);
     if (cleaned) return cleaned;
   }
-  for (let i = images.length - 1; i >= 0; i--) {
-    const cleaned = stripStarPlaceholder(images[i]?.["#text"]);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const cleaned = stripStarPlaceholder(list[i]?.["#text"]);
     if (cleaned) return cleaned;
   }
   return undefined;
@@ -85,7 +96,15 @@ function isRetryableCode(code: number, httpStatus: number): boolean {
   ) {
     return false;
   }
-  if (code === 26 || code === 10 || code === 6 || code === 17 || code === 401 || code === 403 || code === 503) {
+  if (
+    code === 26 ||
+    code === 10 ||
+    code === 6 ||
+    code === 17 ||
+    code === 401 ||
+    code === 403 ||
+    code === 503
+  ) {
     return false;
   }
   if (code === 29 || code === 8 || code === 11 || code === 16) return true;
@@ -128,7 +147,7 @@ async function callLastFm<T>(
 
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
-    if (k === "api_key") continue;
+    if (k === "api_key" || k === "sk") continue;
     if (v !== undefined && v !== "") qs.set(k, String(v));
   }
   const url = `${baseEndpoint}?${qs.toString()}`;
@@ -187,7 +206,6 @@ export async function fetchInstantPreview(
   username: string,
   options: LastFmRequestOptions = {},
 ): Promise<InstantPreviewData> {
-  const skParam = options.sessionKey ? { sk: options.sessionKey } : {};
   const callOpts = {
     accessPin: options.accessPin,
     endpoint: options.endpoint,
@@ -196,41 +214,41 @@ export async function fetchInstantPreview(
   };
   const [infoRes, artistsRes, albumsRes, tracksRes, recentRes] = await Promise.all([
     callLastFm<{ user: Record<string, unknown> }>(
-      { method: "user.getinfo", user: username, ...skParam },
+      { method: "user.getinfo", user: username },
       callOpts,
     ),
-    callLastFm<{ topartists?: { artist?: Array<Record<string, unknown>> } }>(
-      { method: "user.gettopartists", user: username, period: "overall", limit: 10, ...skParam },
+    callLastFm<{ topartists?: { artist?: Array<Record<string, unknown>> | Record<string, unknown> } }>(
+      { method: "user.gettopartists", user: username, period: "overall", limit: 10 },
       callOpts,
     ),
-    callLastFm<{ topalbums?: { album?: Array<Record<string, unknown>> } }>(
-      { method: "user.gettopalbums", user: username, period: "overall", limit: 10, ...skParam },
+    callLastFm<{ topalbums?: { album?: Array<Record<string, unknown>> | Record<string, unknown> } }>(
+      { method: "user.gettopalbums", user: username, period: "overall", limit: 10 },
       callOpts,
     ),
-    callLastFm<{ toptracks?: { track?: Array<Record<string, unknown>> } }>(
-      { method: "user.gettoptracks", user: username, period: "overall", limit: 10, ...skParam },
+    callLastFm<{ toptracks?: { track?: Array<Record<string, unknown>> | Record<string, unknown> } }>(
+      { method: "user.gettoptracks", user: username, period: "overall", limit: 10 },
       callOpts,
     ),
-    callLastFm<{ recenttracks?: { track?: Array<Record<string, unknown>> } }>(
-      { method: "user.getrecenttracks", user: username, limit: 10, ...skParam },
+    callLastFm<{ recenttracks?: { track?: Array<Record<string, unknown>> | Record<string, unknown> } }>(
+      { method: "user.getrecenttracks", user: username, limit: 10 },
       callOpts,
     ),
   ]);
 
   const u = infoRes.user;
   const reg = u.registered as { unixtime?: string } | undefined;
-  const topArtists = (artistsRes.topartists?.artist ?? []).map((a) => ({
+  const topArtists = asArray(artistsRes.topartists?.artist).map((a) => ({
     name: String(a.name ?? ""),
     playcount: Number(a.playcount ?? 0),
     artUrl: pickLargestImage(a.image as Array<{ size?: string; "#text"?: string }>),
   }));
-  const topAlbums = (albumsRes.topalbums?.album ?? []).map((al) => ({
+  const topAlbums = asArray(albumsRes.topalbums?.album).map((al) => ({
     name: String(al.name ?? ""),
     artist: String((al.artist as { name?: string })?.name ?? ""),
     playcount: Number(al.playcount ?? 0),
     artUrl: pickLargestImage(al.image as Array<{ size?: string; "#text"?: string }>),
   }));
-  const topTracks = (tracksRes.toptracks?.track ?? []).map((t) => ({
+  const topTracks = asArray(tracksRes.toptracks?.track).map((t) => ({
     name: String(t.name ?? ""),
     artist: String((t.artist as { name?: string })?.name ?? ""),
     playcount: Number(t.playcount ?? 0),
@@ -239,7 +257,7 @@ export async function fetchInstantPreview(
 
   let nowPlaying: NowPlayingTrack | undefined;
   const recentSample: InstantPreviewData["recentSample"] = [];
-  for (const raw of recentRes.recenttracks?.track ?? []) {
+  for (const raw of asArray(recentRes.recenttracks?.track)) {
     const attr = raw["@attr"] as { nowplaying?: string } | undefined;
     const artist = String((raw.artist as { "#text"?: string })?.["#text"] ?? "");
     const album = String((raw.album as { "#text"?: string })?.["#text"] ?? "");
@@ -281,7 +299,7 @@ export async function fetchLovedTracks(
     const res = await callLastFm<{
       lovedtracks?: {
         "@attr"?: { totalPages?: string };
-        track?: Array<Record<string, unknown>>;
+        track?: Array<Record<string, unknown>> | Record<string, unknown>;
       };
     }>(
       {
@@ -289,7 +307,6 @@ export async function fetchLovedTracks(
         user: username,
         limit: 200,
         page,
-        ...(options.sessionKey ? { sk: options.sessionKey } : {}),
       },
       {
         accessPin: options.accessPin,
@@ -300,7 +317,7 @@ export async function fetchLovedTracks(
     );
 
     totalPages = Math.max(1, Number(res.lovedtracks?.["@attr"]?.totalPages ?? 1));
-    const tracks = res.lovedtracks?.track ?? [];
+    const tracks = asArray(res.lovedtracks?.track);
     for (const t of tracks) {
       const artist = String((t.artist as { name?: string })?.name ?? "");
       const track = String(t.name ?? "");
@@ -318,7 +335,6 @@ export interface SyncRecentTracksOptions {
   username: string;
   accessPin?: string;
   endpoint?: string;
-  sessionKey?: string;
   fromUts?: number;
   toUts: number;
   startPage?: number;
@@ -326,7 +342,12 @@ export interface SyncRecentTracksOptions {
   baseDelayMs?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-  onBatch: (page: number, totalPages: number, items: IngestedScrobbleItem[]) => Promise<void>;
+  onBatch: (
+    page: number,
+    totalPages: number,
+    items: IngestedScrobbleItem[],
+    contiguousWatermark: number,
+  ) => Promise<void>;
 }
 
 export async function syncRecentTracks(opts: SyncRecentTracksOptions): Promise<{
@@ -338,7 +359,7 @@ export async function syncRecentTracks(opts: SyncRecentTracksOptions): Promise<{
     const res = await callLastFm<{
       recenttracks?: {
         "@attr"?: { totalPages?: string; total?: string };
-        track?: Array<Record<string, unknown>>;
+        track?: Array<Record<string, unknown>> | Record<string, unknown>;
       };
     }>(
       {
@@ -349,7 +370,6 @@ export async function syncRecentTracks(opts: SyncRecentTracksOptions): Promise<{
         extended: 0,
         to: opts.toUts,
         ...(opts.fromUts && opts.fromUts > 0 ? { from: opts.fromUts } : {}),
-        ...(opts.sessionKey ? { sk: opts.sessionKey } : {}),
       },
       {
         accessPin: opts.accessPin,
@@ -361,7 +381,7 @@ export async function syncRecentTracks(opts: SyncRecentTracksOptions): Promise<{
     );
 
     const totalPages = Math.max(0, Number(res.recenttracks?.["@attr"]?.totalPages ?? 0));
-    const rawTracks = res.recenttracks?.track ?? [];
+    const rawTracks = asArray(res.recenttracks?.track);
     let nowPlaying: NowPlayingTrack | undefined;
     const items: IngestedScrobbleItem[] = [];
 
@@ -386,8 +406,16 @@ export async function syncRecentTracks(opts: SyncRecentTracksOptions): Promise<{
         artist,
         album,
         track,
-        artistMbid: typeof (raw.artist as { mbid?: string })?.mbid === "string" && (raw.artist as { mbid?: string }).mbid ? (raw.artist as { mbid?: string }).mbid : undefined,
-        albumMbid: typeof (raw.album as { mbid?: string })?.mbid === "string" && (raw.album as { mbid?: string }).mbid ? (raw.album as { mbid?: string }).mbid : undefined,
+        artistMbid:
+          typeof (raw.artist as { mbid?: string })?.mbid === "string" &&
+          (raw.artist as { mbid?: string }).mbid
+            ? (raw.artist as { mbid?: string }).mbid
+            : undefined,
+        albumMbid:
+          typeof (raw.album as { mbid?: string })?.mbid === "string" &&
+          (raw.album as { mbid?: string }).mbid
+            ? (raw.album as { mbid?: string }).mbid
+            : undefined,
         trackMbid: typeof raw.mbid === "string" && raw.mbid ? raw.mbid : undefined,
         albumArtUrl: artUrl,
         isUntimestamped,
@@ -398,28 +426,48 @@ export async function syncRecentTracks(opts: SyncRecentTracksOptions): Promise<{
   };
 
   const firstPageNum = Math.max(1, opts.startPage ?? 1);
+  const completedPages = new Set<number>();
+  let contiguousWatermark = firstPageNum - 1;
+  let commitQueue: Promise<void> = Promise.resolve();
+
+  const enqueueBatch = (page: number, tp: number, items: IngestedScrobbleItem[]): Promise<void> => {
+    const nextCommit = commitQueue.then(async () => {
+      completedPages.add(page);
+      while (completedPages.has(contiguousWatermark + 1)) {
+        contiguousWatermark++;
+      }
+      await opts.onBatch(page, tp, items, contiguousWatermark);
+    });
+    // Keep queue usable cleanly if caller catches error
+    commitQueue = nextCommit.catch(() => {});
+    return nextCommit;
+  };
+
   const first = await fetchPage(firstPageNum);
   let totalFetched = first.items.length;
   if (first.totalPages === 0 && first.items.length === 0) {
     return { totalPages: 0, totalFetched: 0, nowPlaying: first.nowPlaying };
   }
-  await opts.onBatch(firstPageNum, Math.max(1, first.totalPages), first.items);
+  await enqueueBatch(firstPageNum, Math.max(1, first.totalPages), first.items);
 
   const totalPages = first.totalPages;
   const concurrency = Math.max(1, Math.min(3, opts.concurrency ?? 3));
   let nextPage = firstPageNum + 1;
 
-  // Bounded worker pool keeping request rate safely around ~3-4 req/s
-  const workers = Array.from({ length: Math.min(concurrency, Math.max(0, totalPages - firstPageNum)) }, async () => {
-    while (nextPage <= totalPages) {
-      if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const pageToFetch = nextPage++;
-      await sleep(260 * concurrency, opts.signal);
-      const res = await fetchPage(pageToFetch);
-      totalFetched += res.items.length;
-      await opts.onBatch(pageToFetch, totalPages, res.items);
-    }
-  });
+  // Bounded worker pool keeping request rate safely around ~3-4 req/s while commits advance contiguous watermark
+  const workers = Array.from(
+    { length: Math.min(concurrency, Math.max(0, totalPages - firstPageNum)) },
+    async () => {
+      while (nextPage <= totalPages) {
+        if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        const pageToFetch = nextPage++;
+        await sleep(260 * concurrency, opts.signal);
+        const res = await fetchPage(pageToFetch);
+        totalFetched += res.items.length;
+        await enqueueBatch(pageToFetch, totalPages, res.items);
+      }
+    },
+  );
 
   await Promise.all(workers);
   return { totalPages, totalFetched, nowPlaying: first.nowPlaying };
