@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+dist/
+coverage/
+.env
+.env.local
+.env*.local
+*.tsbuildinfo
+next-env.d.ts
+public/wasm/
+AGENTS.md
+docs/RESEARCH_DOSSIER.md
+docs/DECISION_LOG.md

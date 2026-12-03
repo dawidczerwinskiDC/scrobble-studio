@@ -1,0 +1,10 @@
+{
+  "name": "Scrobble Studio",
+  "short_name": "ScrobbleStudio",
+  "description": "Local-first Last.fm & ListenBrainz analytics, canonical catalog engine, and instant multi-format exporter.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0c10",
+  "theme_color": "#0b0c10",
+  "orientation": "any"
+}
